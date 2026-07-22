@@ -1,0 +1,65 @@
+# ----------------------------
+# Python
+# ----------------------------
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# ----------------------------
+# Secrets
+# ----------------------------
+.env
+.env.*
+*.pem
+*.key
+
+# ----------------------------
+# Logs
+# ----------------------------
+*.log
+
+# ----------------------------
+# ChromaDB (generated)
+# ----------------------------
+chroma_db/
+
+# ----------------------------
+# Evaluation outputs
+# ----------------------------
+latency_metrics.json
+
+# ----------------------------
+# Large PDFs (optional)
+# ----------------------------
+lect-qed.pdf
+n.pdf
+
+# ----------------------------
+# Local files
+# ----------------------------
+*.sqlite3
+*.db
+
+
+# Dataset
+industrial_intelligence_platform/
+
+
+# Generated vector database
+chroma_db/
+
+.cache/

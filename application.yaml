@@ -1,0 +1,7 @@
+collection_name: rag-chroma
+embedding_model: BAAI/bge-small-en-v1.5
+reranker_model: BAAI/bge-reranker-v2-m3
+# model: llama-3.3-70b-versatile
+model: llama-3.1-8b-instant
+retriever_fetch_k: 25
+rerank_top_k: 8
