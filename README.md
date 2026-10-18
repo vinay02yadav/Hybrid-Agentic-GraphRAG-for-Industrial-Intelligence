@@ -11,7 +11,7 @@ The platform transforms fragmented operational knowledge into a unified semantic
 **Project Demonstration Video**
 
 **Google Drive:**  
-https://drive.google.com/file/d/1-kgKoqcPNgCmurNflYlFiDlv81Dx_DWa/view?usp=sharing
+https://drive.google.com/file/d/1BqXSkinRgvaMuTrnqJUKvaL5q8ZCK8a8/view?usp=sharing
 
 ---
 
