@@ -1,521 +1,797 @@
-import streamlit as st
 import os
+import shutil
 import tempfile
-import time
-from rag_app import App
+import json
+import logging
+import threading
+from urllib.parse import urlparse
 
-# ==========================================
-# 1. PAGE CONFIG & CUSTOM CSS (Premium Industrial)
-# ==========================================
+import streamlit as st
+from telemetry import record_timing, telemetry_file_path
+
+logger = logging.getLogger(__name__)
+
+
+def _display_source_name(metadata: dict) -> str:
+    """Prefer a real filename and omit opaque document/chunk IDs."""
+    for key in ("filename", "source_file", "source_uri", "source"):
+        value = metadata.get(key)
+        if not value:
+            continue
+        name = os.path.basename(urlparse(str(value)).path or str(value))
+        if name and not any(token in name.lower() for token in ("doc_", "doc-", "document_", "document-", "chunk_", "chunk-")):
+            return name
+    return "Source document"
+
 st.set_page_config(
-    page_title="Unified Operations Brain | CRAG",
-    page_icon="🏭",
+    page_title="PlantOps | Industrial RAG",
+    page_icon="⚙️",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
+# Confirm telemetry is alive as soon as the app is opened. Streamlit reruns the
+# script on interaction, so write one marker per browser session only.
+if not st.session_state.get("_telemetry_session_started", False):
+    st.session_state["_telemetry_session_started"] = True
+    # Do not block Streamlit's first page render on a synchronous append to
+    # Google Drive's FUSE mount. This marker is diagnostic only; all pipeline
+    # telemetry remains recorded by the normal telemetry calls.
+    threading.Thread(
+        target=record_timing,
+        args=("ui_session_started", 0.0),
+        kwargs={
+            "status": "ok",
+            "persistent": str(telemetry_file_path()).startswith("/content/drive/"),
+        },
+        name="ui-session-telemetry",
+        daemon=True,
+    ).start()
+
 st.markdown(
     """
     <style>
-        /* Sleek Industrial Dark Theme Overrides */
-        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;700&family=JetBrains+Mono:wght@400;700&display=swap');
-        
-        .stApp { 
-            font-family: 'Inter', sans-serif; 
-            background-color: #090B10;
-        }
-        
-        /* Headers */
-        h1, h2, h3 { color: #F8FAFC; font-weight: 600; letter-spacing: -0.02em; }
-        
-        /* Custom Dashboard Cards (Glassmorphism) */
-        .telemetry-card {
-            background: rgba(30, 41, 59, 0.6);
-            backdrop-filter: blur(12px);
-            -webkit-backdrop-filter: blur(12px);
-            border: 1px solid rgba(255, 255, 255, 0.08);
-            padding: 24px;
-            border-radius: 12px;
-            box-shadow: 0 8px 32px rgba(0, 0, 0, 0.3);
-            color: #CBD5E1;
-            transition: transform 0.2s ease, box-shadow 0.2s ease;
-        }
-        .telemetry-card:hover {
-            transform: translateY(-2px);
-            box-shadow: 0 12px 40px rgba(0, 0, 0, 0.4);
-            border: 1px solid rgba(255, 255, 255, 0.15);
-        }
-        .telemetry-value { 
-            font-size: 36px; 
-            font-weight: 700; 
-            background: linear-gradient(135deg, #4ADE80 0%, #10B981 100%);
-            -webkit-background-clip: text;
-            -webkit-text-fill-color: transparent;
-            margin-top: 8px;
-            font-family: 'JetBrains Mono', monospace;
-        }
-        .telemetry-value.warning { background: linear-gradient(135deg, #FACC15 0%, #EAB308 100%); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
-        .telemetry-value.danger { background: linear-gradient(135deg, #F87171 0%, #EF4444 100%); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
-        .telemetry-label { font-size: 13px; text-transform: uppercase; letter-spacing: 1.5px; color: #94A3B8; font-weight: 600; display: flex; align-items: center; gap: 8px;}
-        
-        /* Terminal Status Text */
-        .terminal-status {
-            font-family: 'JetBrains Mono', monospace;
-            color: #38BDF8;
-            background: #0F172A;
-            padding: 12px;
-            border-radius: 6px;
-            border-left: 3px solid #38BDF8;
-            font-size: 13px;
-        }
-
-        /* Status Badges */
-        .badge-organic { background: rgba(16, 185, 129, 0.1); color: #10B981; padding: 6px 12px; border-radius: 6px; border: 1px solid rgba(16, 185, 129, 0.2); font-size: 12px; font-weight: 600; display: inline-block; }
-        .badge-cheat { background: rgba(239, 68, 68, 0.1); color: #EF4444; padding: 6px 12px; border-radius: 6px; border: 1px solid rgba(239, 68, 68, 0.2); font-size: 12px; font-weight: 600; display: inline-block; }
-        
-        /* Message Boxes */
-        .anti-cheat-box {
-            background-color: rgba(239, 68, 68, 0.1);
-            border-left: 4px solid #EF4444;
-            padding: 12px 16px;
-            border-radius: 4px;
-            margin: 10px 0;
-            font-size: 0.9em;
-            color: #FCA5A5;
-        }
-        .constraint-box {
-            background-color: rgba(51, 65, 85, 0.5);
-            padding: 12px;
-            border-radius: 6px;
-            border-left: 3px solid #60A5FA;
-            margin-bottom: 15px;
-            font-size: 0.85em;
-            color: #E2E8F0;
-        }
-        .error-box { color: #FCA5A5; font-size: 0.85em; padding: 5px 0; }
-
-        /* Clean up the chat input */
-        .stChatInputContainer { padding-bottom: 20px; }
-        
-        /* Expander UI */
-        .streamlit-expanderHeader {
-            background-color: rgba(30, 41, 59, 0.4) !important;
-            border-radius: 8px !important;
-            border: 1px solid rgba(255,255,255,0.05) !important;
-        }
+    .stApp { background-color: #090B10; }
+    h1, h2, h3 { color: #F8FAFC; font-weight: 600; }
+    .telemetry-card {
+        background: rgba(30, 41, 59, 0.6);
+        border: 1px solid rgba(255,255,255,0.08);
+        padding: 20px;
+        border-radius: 12px;
+        color: #CBD5E1;
+    }
+    .telemetry-value {
+        font-size: 32px;
+        font-weight: 700;
+        color: #4ADE80;
+        margin-top: 8px;
+    }
+    .telemetry-value.warning { color: #FACC15; }
+    .telemetry-value.danger { color: #F87171; }
+    .telemetry-label {
+        font-size: 13px;
+        text-transform: uppercase;
+        letter-spacing: 1px;
+        color: #94A3B8;
+        font-weight: 600;
+    }
+    .terminal-status {
+        font-family: monospace;
+        color: #38BDF8;
+        background: #0F172A;
+        padding: 12px;
+        border-radius: 6px;
+        border-left: 3px solid #38BDF8;
+    }
+    .constraint-box {
+        background: rgba(51, 65, 85, 0.5);
+        padding: 12px;
+        border-radius: 6px;
+        border-left: 3px solid #60A5FA;
+        margin-bottom: 15px;
+        color: #E2E8F0;
+    }
+    .error-box { color: #FCA5A5; padding: 5px 0; }
+    .anti-cheat-box {
+        background: rgba(239, 68, 68, 0.1);
+        border-left: 4px solid #EF4444;
+        padding: 12px 16px;
+        border-radius: 4px;
+        margin: 10px 0;
+        color: #FCA5A5;
+    }
+    .streamlit-expanderHeader {
+        background-color: rgba(30, 41, 59, 0.4) !important;
+        border-radius: 8px !important;
+    }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
-# ==========================================
-# 2. STATE INITIALIZATION
-# ==========================================
+
+# Defaults only: do not import rag_app or load models during page startup.
 if "app" not in st.session_state:
-    st.session_state.app = App()
+    st.session_state.app = None
 if "messages" not in st.session_state:
     st.session_state.messages = []
-
-db_exists = os.path.exists("./chroma_db")
 if "ingested" not in st.session_state:
-    st.session_state.ingested = db_exists
+    st.session_state.ingested = False
 if "ingestion_in_progress" not in st.session_state:
     st.session_state.ingestion_in_progress = False
+if "evaluation_results" not in st.session_state:
+    st.session_state.evaluation_results = {}
 
-# ==========================================
-# 3. SIDEBAR: DATA CONTROL CENTER
-# ==========================================
-with st.sidebar:
-    st.image("https://cdn-icons-png.flaticon.com/512/2823/2823545.png", width=60)
-    st.title("Control Center")
-    st.caption("Industrial Knowledge Graph & Vector DB")
 
-    st.divider()
+@st.cache_resource(show_spinner=False)
+def _shared_backend_holder():
+    """Reuse one GPU/database backend across tabs and reconnected sessions."""
+    return {"app": None, "lock": threading.RLock()}
 
-    # --- LOAD EXISTING DB BUTTON ---
-    st.subheader("🔌 Connection")
-    if st.button("Load Existing Database", use_container_width=True, type="secondary"):
-        with st.spinner("Connecting to ChromaDB & Neo4j..."):
-            success = st.session_state.app.load_existing_databases()
-            if success:
-                st.session_state.ingested = True
-                st.success("✅ Connected to existing databases!")
-                st.session_state.messages.append(
-                    {
-                        "role": "assistant",
-                        "content": "🔌 **System Connected.** I am synced to your existing Knowledge Graph and Vector Store. How can I assist you with the plant operations today?",
-                    }
-                )
-                st.rerun()
-            else:
-                st.error("❌ Failed to connect. Check terminal logs.")
 
-    st.divider()
+_backend_holder = _shared_backend_holder()
+if st.session_state.app is None and _backend_holder["app"] is not None:
+    st.session_state.app = _backend_holder["app"]
 
-    # --- INGESTION CONTROLS ---
-    st.subheader("📥 Ingest New Data")
 
+def metric_class(value):
+    if value is None or value >= 0.8:
+        return ""
+    if value >= 0.5:
+        return "warning"
+    return "danger"
+
+
+def render_metric(label, value):
+    shown = "N/A" if value is None else f"{value * 100:.1f}%"
     st.markdown(
-        '<div class="constraint-box"><b>Limits:</b> Max 20 Uploads | 10MB per file<br><b>Formats:</b> PDF, TXT, JSON, MD, CSV, URL</div>',
+        f"""
+        <div class="telemetry-card">
+            <div class="telemetry-label">{label}</div>
+            <div class="telemetry-value {metric_class(value)}">{shown}</div>
+        </div>
+        """,
         unsafe_allow_html=True,
     )
 
-    st.markdown("**1. Local Folder (Simulated DB)**")
-    folder_path = st.text_input(
-        "Folder Path",
-        label_visibility="collapsed",
-        placeholder="industrial_intelligence_platform",
-        disabled=st.session_state.ingestion_in_progress,
+
+def render_ordinal_metric(label, value):
+    """Display the RAGAS rubric score on its native 1–5 ordinal scale."""
+    if value is None:
+        shown, score_class = "N/A", ""
+    else:
+        shown = f"{int(value)} / 5"
+        score_class = "" if value >= 4 else "warning" if value >= 3 else "danger"
+    st.markdown(
+        f"""
+        <div class="telemetry-card">
+            <div class="telemetry-label">{label}</div>
+            <div class="telemetry-value {score_class}">{shown}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
 
-    st.markdown("**2. Upload Documents**")
-    uploaded_files = st.file_uploader(
-        "Upload",
-        label_visibility="collapsed",
-        type=["pdf", "txt", "json", "md", "docx", "csv"],
-        accept_multiple_files=True,
-        disabled=st.session_state.ingestion_in_progress,
+
+# Render the page before any model initialization.
+st.title("⚙️ PlantOps")
+st.caption("Industrial records, connected and searchable.")
+
+app = st.session_state.app
+
+with st.sidebar:
+    st.title("PlantOps")
+    st.caption("Industrial knowledge search")
+    st.divider()
+    st.subheader("🔌 Connection")
+
+    if app is None:
+        st.info(
+            "The UI is running. Connect when you are ready to initialize "
+            "the GPU models and database pipeline."
+        )
+        if st.button(
+            "⚡ Load Existing Database",
+            type="primary",
+            use_container_width=True,
+        ):
+            initialization_status = None
+            try:
+                with st.status(
+                    "Initializing the GPU models and database pipeline...",
+                    expanded=True,
+                ) as initialization_status:
+                    # Lazy, process-wide initialization: a second browser tab or
+                    # a reconnected Streamlit session reuses the already-loaded
+                    # GPU models, Chroma client and BM25 index.
+                    with _backend_holder["lock"]:
+                        if _backend_holder["app"] is None:
+                            from rag_app import App
+
+                            def _show_initialization_stage(message):
+                                st.write(message)
+
+                            _backend_holder["app"] = App(
+                                progress_callback=_show_initialization_stage
+                            )
+                        st.session_state.app = _backend_holder["app"]
+                    # App construction initializes models and connects to the
+                    # configured stores. Do not initialize the pipeline twice.
+                    health = st.session_state.app.health_status()
+                    st.session_state.ingested = (
+                        health.get("active_vector_chunks", 0) > 0
+                    )
+                    if (
+                        health.get("neo4j") == "ready"
+                        and health.get("neo4j_schema") == "ready"
+                    ):
+                        initialization_label = "GPU, Chroma, and Neo4j are ready."
+                    else:
+                        initialization_label = (
+                            "GPU and Chroma vector retrieval are ready; Neo4j is unavailable."
+                        )
+                    initialization_status.update(
+                        label=initialization_label, state="complete"
+                    )
+                if (
+                    health.get("neo4j") == "ready"
+                    and health.get("neo4j_schema") == "ready"
+                ):
+                    st.success("GPU models, Chroma, and Neo4j are ready.")
+                else:
+                    if health.get("neo4j") == "ready":
+                        st.warning(
+                            "GPU models, Chroma, and the Neo4j connection are ready, but "
+                            "Neo4j schema/recovery initialization is incomplete. Existing "
+                            "vector-backed questions can still run; ingestion is disabled."
+                        )
+                    else:
+                        st.warning(
+                            "GPU models and Chroma vector retrieval are ready, but Neo4j is "
+                            "unavailable. Existing vector-backed questions can still run; "
+                            "new ingestion and graph retrieval require Neo4j connectivity."
+                        )
+                    if health.get("neo4j_error"):
+                        st.caption(f"Neo4j diagnostic: {health['neo4j_error']}")
+                st.rerun()
+            except Exception as exc:
+                with _backend_holder["lock"]:
+                    cached_app = _backend_holder.get("app")
+                    if cached_app is not None:
+                        try:
+                            cached_app.clear()
+                        except Exception:
+                            logger.exception("Could not clean up partially initialized backend")
+                    _backend_holder["app"] = None
+                st.session_state.app = None
+                logger.exception("Backend initialization failed")
+                if initialization_status is not None:
+                    initialization_status.update(
+                        label="Backend initialization failed.", state="error"
+                    )
+                st.error(f"Backend initialization failed: {exc}")
+                with st.expander("Startup traceback (for diagnosis)"):
+                    st.exception(exc)
+    st.divider()
+    st.subheader("📥 Ingest New Data")
+    st.markdown(
+        '<div class="constraint-box"><b>Dataset:</b> mount Google Drive and '
+        "enter its runtime folder path below.<br><b>Supported:</b> PDF, TXT, "
+        "JSON, MD, DOCX, CSV, URL</div>",
+        unsafe_allow_html=True,
     )
 
-    st.markdown("**3. Web URL**")
-    web_url = st.text_input(
-        "URL",
-        label_visibility="collapsed",
-        placeholder="https://example.com/report",
-        disabled=st.session_state.ingestion_in_progress,
+    backend_ready = st.session_state.app is not None
+    backend_health = {}
+    if backend_ready:
+        try:
+            backend_health = st.session_state.app.health_status()
+        except Exception as exc:
+            st.warning(f"Could not verify backend health: {exc}")
+    neo4j_ingestion_ready = (
+        backend_health.get("neo4j") == "ready"
+        and backend_health.get("neo4j_schema") == "ready"
     )
+    ingestion_disabled = (
+        not backend_ready
+        or not neo4j_ingestion_ready
+        or st.session_state.ingestion_in_progress
+    )
+    if backend_ready and not neo4j_ingestion_ready:
+        if backend_health.get("neo4j") == "ready":
+            st.warning(
+                "Neo4j is reachable, but its schema or pending-ingestion recovery "
+                "check did not complete. Ingestion is disabled until that check succeeds."
+            )
+        else:
+            st.warning(
+                "Ingestion is disabled until Neo4j is connected and its schema/recovery "
+                "check succeeds. Vector-only search remains available for existing chunks."
+            )
 
-    if st.button("🚀 Run Hybrid Ingestion", type="primary", use_container_width=True):
+    source_mode = st.radio(
+        "Choose one ingestion source",
+        ("Upload files", "Dataset folder", "Web URL"),
+        horizontal=True,
+        disabled=ingestion_disabled,
+    )
+    folder_path = ""
+    uploaded_files = []
+    web_url = ""
+    if source_mode == "Dataset folder":
+        folder_path = st.text_input(
+            "Dataset folder path",
+            value=os.getenv("DATASET_DIR", ""),
+            placeholder="/content/drive/MyDrive/industrial_intelligence_platform",
+            disabled=ingestion_disabled,
+        )
+    elif source_mode == "Upload files":
+        uploaded_files = st.file_uploader(
+            "Choose documents",
+            type=["pdf", "txt", "json", "md", "docx", "csv"],
+            accept_multiple_files=True,
+            disabled=ingestion_disabled,
+        ) or []
+    else:
+        web_url = st.text_input(
+            "Web URL",
+            placeholder="https://en.wikipedia.org/wiki/...",
+            disabled=ingestion_disabled,
+        )
+
+    if st.button(
+        "🚀 Run Hybrid Ingestion",
+        type="primary",
+        use_container_width=True,
+        disabled=ingestion_disabled,
+    ):
         st.session_state.ingestion_in_progress = True
+        # Keep the upload source path deterministic across reruns. The document
+        # ID is derived from this path, so a later upload with the same filename
+        # becomes a new revision instead of a second active document. The folder
+        # is still removed after ingestion; recreating it preserves the same path.
+        temp_dir = os.path.join(tempfile.gettempdir(), "correctiverag_uploads")
+        os.makedirs(temp_dir, exist_ok=True)
         file_paths = []
         urls = []
-        anti_cheat_triggered = False
-        file_errors = []
+        errors = []
+        seen_upload_names = set()
+        blocked_graph_files = False
+        blocked_names = {
+            "nodes.csv",
+            "edges.csv",
+            "plant_topology.graphml",
+        }
+        extensions = (".pdf", ".txt", ".md", ".json", ".docx", ".csv")
 
-        with st.spinner("Initializing Dual-Engine Ingestion..."):
-            temp_dir = tempfile.mkdtemp()
-
-            if web_url and web_url.strip():
-                clean_url = web_url.strip().lower()
-                if clean_url.startswith("http://") or clean_url.startswith("https://"):
+        try:
+            if web_url.strip():
+                parsed = urlparse(web_url.strip())
+                if parsed.scheme in {"http", "https"} and parsed.netloc:
                     urls.append(web_url.strip())
                 else:
-                    file_errors.append("❌ URL must start with http:// or https://")
-
-            if uploaded_files:
-                if len(uploaded_files) > 20:
-                    file_errors.append(
-                        f"❌ Too many files: {len(uploaded_files)}/20 max"
+                    errors.append(
+                        "URL must be a complete address starting with "
+                        "http:// or https://."
                     )
-                else:
-                    for file in uploaded_files:
-                        file_size_mb = file.size / (1024 * 1024)
-                        if file_size_mb > 10:
-                            file_errors.append(
-                                f"❌ '{file.name}' is {file_size_mb:.1f}MB (10MB max)"
-                            )
-                            continue
 
-                        if file.name.lower() in [
-                            "nodes.csv",
-                            "edges.csv",
-                            "plant_topology.graphml",
-                        ]:
-                            anti_cheat_triggered = True
-                            st.markdown(
-                                f'<div class="anti-cheat-box">🛡️ <b>Anti-Cheat:</b> Blocked `{file.name}`.</div>',
-                                unsafe_allow_html=True,
-                            )
-                            continue
-
-                        file_path = os.path.join(temp_dir, file.name)
-                        with open(file_path, "wb") as f:
-                            f.write(file.getbuffer())
-                        file_paths.append(file_path)
-
-            if folder_path and os.path.isdir(folder_path):
-                for root, dirs, files in os.walk(folder_path):
-                    for file in files:
-                        if file.lower() in [
-                            "nodes.csv",
-                            "edges.csv",
-                            "plant_topology.graphml",
-                        ]:
-                            if not anti_cheat_triggered:
-                                st.markdown(
-                                    f'<div class="anti-cheat-box">🛡️ <b>Anti-Cheat Active:</b> Blocked answer keys to force organic learning.</div>',
-                                    unsafe_allow_html=True,
-                                )
-                            anti_cheat_triggered = True
-                            continue
-
-                        if file.lower().endswith(
-                            (".pdf", ".txt", ".md", ".json", ".docx", ".csv")
-                        ):
-                            file_paths.append(os.path.join(root, file))
-
-            if file_errors:
-                for err in file_errors:
+            for uploaded in uploaded_files or []:
+                if uploaded.name.lower() in blocked_names:
+                    blocked_graph_files = True
                     st.markdown(
-                        f'<div class="error-box">{err}</div>', unsafe_allow_html=True
+                        f'<div class="anti-cheat-box">Blocked '
+                        f"<b>{uploaded.name}</b>: provide source documents "
+                        f"so relationships can be inferred from their contents."
+                        f"</div>",
+                        unsafe_allow_html=True,
+                    )
+                    continue
+
+                safe_name = uploaded.name.replace("\\", "/").rsplit("/", 1)[-1]
+                if not safe_name or safe_name in {".", ".."}:
+                    errors.append("An uploaded file has an invalid filename.")
+                    continue
+                normalized_name = safe_name.casefold()
+                if normalized_name in seen_upload_names:
+                    errors.append(
+                        f"Two uploaded files share the filename {safe_name}; "
+                        "upload them separately so replacement is unambiguous."
+                    )
+                    continue
+                seen_upload_names.add(normalized_name)
+                destination = os.path.join(temp_dir, safe_name)
+                with open(destination, "wb") as output:
+                    output.write(uploaded.getbuffer())
+                file_paths.append(destination)
+
+            if folder_path.strip():
+                if not os.path.isdir(folder_path):
+                    errors.append(f"Dataset folder does not exist: {folder_path}")
+                else:
+                    for root, dirs, files in os.walk(folder_path):
+                        dirs[:] = [
+                            name
+                            for name in dirs
+                            if name
+                            not in {
+                                ".git",
+                                ".cache",
+                                "__pycache__",
+                                "venv",
+                                ".venv",
+                                "chroma_db",
+                            }
+                        ]
+                        for filename in files:
+                            lower_name = filename.lower()
+                            if lower_name in blocked_names:
+                                blocked_graph_files = True
+                                continue
+                            if lower_name.endswith(extensions):
+                                file_paths.append(os.path.join(root, filename))
+
+            if blocked_graph_files:
+                st.info(
+                    "Predefined graph structure files were skipped. "
+                    "Relationships are inferred from source documents."
+                )
+
+            if errors:
+                for error in errors:
+                    st.markdown(
+                        f'<div class="error-box">{error}</div>',
+                        unsafe_allow_html=True,
                     )
             elif file_paths or urls:
-                try:
-                    st.session_state.app.ingest(pdf_file_paths=file_paths, urls=urls)
-                    st.session_state.ingested = True
-                    st.success(
-                        f"✅ Ingested {len(file_paths)} files and {len(urls)} URLs!"
+                with st.spinner(
+                    "Loading sources, replacing matching filenames, and synchronizing stores..."
+                ):
+                    report = st.session_state.app.ingest(
+                        pdf_file_paths=file_paths,
+                        urls=urls,
+                        # Filename replacement is explicit only for uploads.
+                        # Folder ingestion preserves same-named files in
+                        # different directories as separate documents.
+                        replace_by_filename=(source_mode == "Upload files"),
                     )
-                    if anti_cheat_triggered:
-                        st.toast(
-                            "🛡️ Graph mapped autonomously without structural answer keys!",
-                            icon="🧠",
-                        )
-                except Exception as e:
-                    st.error(f"❌ Ingestion failed: {str(e)}")
-            else:
-                st.warning("⚠️ No valid files or URLs found.")
+                    health = st.session_state.app.health_status()
+                    st.session_state.ingested = (
+                        health.get("active_vector_chunks", 0) > 0
+                    )
 
-        st.session_state.ingestion_in_progress = False
+                st.success(
+                    f"Ingestion finished: "
+                    f"{report.get('documents_processed', 0)} documents processed, "
+                    f"{report.get('documents_replaced', 0)} existing same-name records reconciled, "
+                    f"{report.get('chunk_versions_removed_for_replacement', 0)} old chunk versions removed, "
+                    f"{report.get('documents_unchanged', 0)} unchanged, "
+                    f"{report.get('documents_failed', 0)} failed; "
+                    f"{report.get('chunks_processed', 0)} chunks synchronized."
+                )
+                if report.get("load_errors") or report.get("sync_errors"):
+                    st.warning(
+                        f"Some sources failed: "
+                        f"{len(report.get('load_errors', []))} load errors; "
+                        f"{len(report.get('sync_errors', []))} synchronization "
+                        f"errors. See Colab output for details."
+                    )
+                    for sync_error in report.get("sync_errors", []):
+                        st.error(
+                            f"Document synchronization failed for "
+                            f"{sync_error.get('document_id', 'unknown document')}: "
+                            f"{sync_error.get('error', 'unknown error')}"
+                        )
+                if report.get("replacement_receipts"):
+                    with st.expander("Verified replacement details"):
+                        for receipt in report["replacement_receipts"]:
+                            st.write(
+                                f"{receipt['filename']}: updated existing document "
+                                f"{receipt['document_id']}; removed "
+                                f"{receipt['old_chunk_versions_removed']} obsolete chunk version(s), "
+                                f"and {receipt['duplicate_documents_removed']} duplicate document record(s)."
+                            )
+            else:
+                st.warning("No valid files or URLs were provided.")
+        except Exception as exc:
+            st.error(f"Ingestion failed: {exc}")
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            st.session_state.ingestion_in_progress = False
 
     st.divider()
-
     st.subheader("⚙️ System Status")
-    if st.session_state.ingested:
-        st.markdown(
-            "<span class='badge-organic'>🟢 ONLINE: Dual-Engine Active</span>",
-            unsafe_allow_html=True,
-        )
-        st.caption("Vector DB: Chroma | Graph DB: Neo4j")
+    st.caption(f"Telemetry JSONL: `{telemetry_file_path()}`")
+
+    if st.session_state.app is None:
+        st.markdown("**NOT CONNECTED**")
+        st.caption("Click “Load Existing Database” to initialize the GPU and database pipeline.")
     else:
-        st.markdown(
-            "<span class='badge-cheat'>🔴 OFFLINE: Awaiting Data</span>",
-            unsafe_allow_html=True,
+        try:
+            health = st.session_state.app.health_status()
+            st.session_state.ingested = health.get("active_vector_chunks", 0) > 0
+            workflow_ready = health.get("workflow") == "ready"
+            all_ready = (
+                workflow_ready
+                and health.get("vector_store") == "ready"
+                and health.get("embedding_service") == "ready"
+                and health.get("reranker") == "ready"
+                and health.get("neo4j") == "ready"
+                and health.get("neo4j_schema") == "ready"
+                and str(health.get("graph_vector_index", "")).startswith("ONLINE")
+            )
+            status = (
+                "READY"
+                if all_ready and st.session_state.ingested
+                else "PARTIAL" if workflow_ready else "OFFLINE"
+            )
+            st.markdown(
+                f"**{status}** · "
+                f"{health.get('active_vector_chunks', 0)} active chunks"
+            )
+            st.caption(
+                f"Embedding {health.get('embedding_service', 'unknown')} · "
+                f"Reranker {health.get('reranker', 'unknown')} · "
+                f"Neo4j {health.get('neo4j', 'unknown')} · "
+                f"Neo4j schema {health.get('neo4j_schema', 'unknown')} · "
+                f"RAGAS {health.get('evaluation', 'unknown')}"
+            )
+            st.caption(
+                f"Vector index: {health.get('vector_index', 'unknown')} · "
+                f"Graph entity index: {health.get('graph_vector_index', 'unknown')}"
+            )
+            if health.get("neo4j_error"):
+                with st.expander("Neo4j connection diagnostic", expanded=False):
+                    st.code(str(health["neo4j_error"]), language="text")
+        except Exception as exc:
+            st.error(f"Could not read system status: {exc}")
+
+        if st.button("Disconnect and Clear Chat", use_container_width=True):
+            with _backend_holder["lock"]:
+                shared_app = _backend_holder.get("app")
+                try:
+                    if shared_app is not None:
+                        shared_app.clear()
+                    elif st.session_state.app is not None:
+                        st.session_state.app.clear()
+                except Exception:
+                    logger.exception("Error while clearing the shared backend")
+                _backend_holder["app"] = None
+            st.session_state.app = None
+            st.session_state.ingested = False
+            st.session_state.messages = []
+            st.rerun()
+
+        st.caption(
+            "Disconnecting clears in-memory clients and chat history. "
+            "Persisted database records remain stored."
         )
 
-    st.write("")
-    if st.button("🗑️ Clear Database Memory", use_container_width=True):
-        st.session_state.app.clear()
-        st.session_state.ingested = False
-        st.session_state.messages = []
-        st.rerun()
 
-# ==========================================
-# 4. MAIN AREA: INTELLIGENCE TERMINAL
-# ==========================================
-st.title("🏭 Unified Operations Brain")
-st.markdown(
-    "Query deep operational links across **Shift Handovers**, **Work Orders**, **Supply Chain**, and **SCADA History**."
+def _assistant_message_with_sources(answer: str, documents) -> str:
+    text = str(answer or "").strip()
+    names = []
+    for document in documents or []:
+        metadata = getattr(document, "metadata", {}) or {}
+        name = _display_source_name(metadata)
+        if name != "Source document" and name not in names:
+            names.append(name)
+    if names:
+        citation_text = ", ".join(names[:4])
+        if len(names) > 4:
+            citation_text += f", and {len(names) - 4} more"
+        text += f"\n\n---\n**Sources:** {citation_text}"
+    return text
+
+
+def _render_ragas_result(result: dict):
+    st.markdown("### 📊 RAGAS Evaluation")
+    status = result.get("evaluation_status", result.get("status", "unavailable"))
+    st.caption(
+        f"Status: {status}. Faithfulness and Context Relevance are percentages; "
+        "Answer Coverage is a RAGAS rubric score from 1 to 5. N/A means the judge did not return a valid score."
+    )
+    history = result.get("evaluation_history", [])
+    if result.get("retry_reason"):
+        st.info(f"Corrective pass: {result['retry_reason']}")
+    if result.get("correction_action"):
+        st.caption(f"Supervisor action: {result['correction_action']}")
+    if len(history) > 1:
+        rows = []
+        for item in history:
+            rows.append({
+                "Answer attempt": item.get("attempt"),
+                "Status": item.get("status"),
+                "Context relevance": "N/A" if item.get("context_relevance") is None else f"{float(item['context_relevance']) * 100:.1f}%",
+                "Faithfulness": "N/A" if item.get("faithfulness") is None else f"{float(item['faithfulness']) * 100:.1f}%",
+                "Answer coverage": "N/A" if item.get("answer_coverage") is None else f"{int(item['answer_coverage'])} / 5",
+            })
+        st.markdown("**RAGAS score comparison**")
+        st.dataframe(rows, hide_index=True, use_container_width=True)
+    if result.get("evaluation_reason"):
+        st.warning(result["evaluation_reason"])
+    errors = result.get("metric_errors", []) or []
+    details = result.get("metric_error_details", {}) or {}
+    diagnostics = result.get("metric_diagnostics", {}) or {}
+    if errors:
+        st.caption("Metrics without a score: " + ", ".join(errors))
+        with st.expander("Why a RAGAS metric did not score", expanded=False):
+            for name in errors:
+                st.markdown(f"**{name}**")
+                diag = diagnostics.get(name, {}) or {}
+                if diag:
+                    recovered = diag.get("recovered_http_statuses", []) or []
+                    st.caption(
+                        f"Judge calls: {diag.get('judge_calls', 0)} · "
+                        f"Failed calls: {diag.get('failed_calls', 0)} · "
+                        f"Retries: {diag.get('transient_retries', 0)} · "
+                        f"Duration: {float(diag.get('duration_seconds', 0.0)):.2f}s"
+                    )
+                    if recovered:
+                        st.caption("Recovered transient HTTP statuses: " + ", ".join(map(str, recovered)))
+                if details.get(name):
+                    st.code(details[name], language="text")
+                elif diag.get("error"):
+                    st.code(diag["error"], language="text")
+                elif not diag:
+                    st.caption("No per-judge diagnostics were returned by the backend. Check the ragas_metric telemetry entries.")
+    for name, warning in (result.get("metric_warnings", {}) or {}).items():
+        st.warning(f"{name}: {warning}")
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        render_metric("🎯 Context Relevance", result.get("context_relevance"))
+    with c2:
+        render_metric("Faithfulness", result.get("faithfulness"))
+    with c3:
+        render_ordinal_metric("Answer Coverage (1–5)", result.get("answer_coverage"))
+    if result.get("duration_seconds") is not None:
+        st.caption(f"Background evaluation duration: {result['duration_seconds']:.1f}s (did not block answer delivery).")
+
+
+@st.fragment(run_every=2)
+def _poll_ragas_job(app_instance, job_id: str, message_index: int):
+    """Poll a background evaluator and update the assistant message when it finishes."""
+    manager = getattr(app_instance, "workflow_manager", None)
+    job = manager.get_evaluation_job(job_id) if manager is not None else None
+    cached = st.session_state.evaluation_results.get(job_id)
+    if cached is not None:
+        _render_ragas_result(cached)
+        return
+    if not job:
+        st.caption("RAGAS job is no longer available in this app session.")
+        return
+    if job.get("status") == "running":
+        st.info(f"RAGAS running in the background: {job.get('stage', 'evaluating')}. Your answer is already available.")
+        return
+
+    st.session_state.evaluation_results[job_id] = job
+    if job.get("generation") and 0 <= message_index < len(st.session_state.messages):
+        message = st.session_state.messages[message_index]
+        message["content"] = _assistant_message_with_sources(
+            job["generation"], job.get("selected_evidence", [])
+        )
+    # Re-render the chat using the final corrected answer and completed scores.
+    st.rerun()
+
+
+# Show prior conversation and any completed background evaluation.
+for message_index, message in enumerate(st.session_state.messages):
+    with st.chat_message(message["role"]):
+        st.markdown(message["content"])
+        job_id = message.get("evaluation_job_id")
+        if message["role"] == "assistant" and job_id and st.session_state.app is not None:
+            cached = st.session_state.evaluation_results.get(job_id)
+            if cached:
+                _render_ragas_result(cached)
+            else:
+                _poll_ragas_job(st.session_state.app, job_id, message_index)
+
+chat_disabled = st.session_state.app is None or not st.session_state.ingested
+prompt = st.chat_input(
+    "E.g., Explain the sequence of events that led to the failure of PMP-108...",
+    disabled=chat_disabled,
 )
-st.write("")  # Spacer
 
-# Display Chat History
-for msg in st.session_state.messages:
-    with st.chat_message(msg["role"]):
-        st.markdown(msg["content"])
-
-# Chat Input
-if prompt := st.chat_input(
-    "E.g., Explain the sequence of events that led to the failure of PMP-108..."
-):
+if prompt:
     st.session_state.messages.append({"role": "user", "content": prompt})
     with st.chat_message("user"):
         st.markdown(prompt)
 
-    if not st.session_state.ingested:
-        st.error(
-            "⚠️ **System Offline:** The Operations Brain is empty. Please Load Existing Database or Ingest Data via the Control Center."
+    with st.chat_message("assistant"):
+        status_placeholder = st.empty()
+        answer_placeholder = st.empty()
+        status_placeholder.markdown(
+            "<div class='terminal-status'>[SYSTEM] Retrieving vector and graph evidence...</div>",
+            unsafe_allow_html=True,
         )
-    else:
-        with st.chat_message("assistant"):
-            # Live Status Terminal
-            status_placeholder = st.empty()
-            with status_placeholder.container():
-                st.markdown(
-                    "<div class='terminal-status'>[SYSTEM] Initiating multi-agent reasoning protocol...</div>",
-                    unsafe_allow_html=True,
-                )
-
-            metrics_container = st.empty()
-            answer_container = st.empty()
-            logs_expander = st.expander(
-                "🔍 View AI Reasoning & Retrieved Evidence", expanded=False
-            )
-
-            final_generation = ""
-            system_confidence = "Evaluating..."
-            metrics = {"context": 0.0, "faithfulness": 0.0, "relevancy": 0.0}
-            reasoning = {"faith": "Pending...", "rel": "Pending..."}
-
-            try:
-                # Execute pipeline and stream updates
-                results = st.session_state.app.invoke(prompt)
-
-                for step in results:
-                    for node_name, state in step.items():
-                        # Update status UI dynamically
-                        with status_placeholder.container():
-                            st.markdown(
-                                f"<div class='terminal-status'>[AGENT THREAD] Running module: <b>{node_name.upper()}</b>...</div>",
-                                unsafe_allow_html=True,
-                            )
-
-                        if "context_precision_score" in state:
-                            metrics["context"] = float(
-                                state.get("context_precision_score", 0.0)
-                            )
-                        if "faithfulness_score" in state:
-                            metrics["faithfulness"] = float(
-                                state.get("faithfulness_score", 0.0)
-                            )
-                            reasoning["faith"] = state.get(
-                                "faithfulness_reasoning", "N/A"
-                            )
-                        if "answer_relevance_score" in state:
-                            metrics["relevancy"] = float(
-                                state.get("answer_relevance_score", 0.0)
-                            )
-                            reasoning["rel"] = state.get(
-                                "answer_relevance_reasoning", "N/A"
-                            )
-                        if "system_confidence" in state:
-                            system_confidence = state["system_confidence"]
-
-                        if "generation" in state and state["generation"]:
-                            final_generation = state["generation"]
-
-                        if node_name == "supervisor":
-                            with logs_expander:
-                                st.markdown(
-                                    f"#### 🎯 System Calibration: `{system_confidence}`"
-                                )
-
-                                v_find = state.get("vector_findings", [])
-                                if v_find:
-                                    st.markdown("##### 📄 Vector Evidence")
-                                    for i, v in enumerate(v_find):
-                                        score_val = v.get("score", 0.0)
-                                        score_str = (
-                                            f"{score_val:.2f}"
-                                            if isinstance(score_val, float)
-                                            else str(score_val)
-                                        )
-                                        st.markdown(
-                                            f"**{i+1}. {v.get('source')}** | Method: `{v.get('method')}` | Score: `{score_str}`\n```text\n{v.get('content')}\n```"
-                                        )
-
-                                g_find = state.get("graph_findings", [])
-                                if g_find:
-                                    st.markdown("##### 🕸️ Graph Evidence")
-                                    for i, g in enumerate(g_find):
-                                        score_val = g.get("score", 0.0)
-                                        score_str = (
-                                            f"{score_val:.2f}"
-                                            if isinstance(score_val, float)
-                                            else str(score_val)
-                                        )
-                                        st.markdown(
-                                            f"**{i+1}. {g.get('source')}** | Method: `{g.get('method')}` | Score: `{score_str}`\n```text\n{g.get('content')}\n```"
-                                        )
-
-                # Clear live status once done
-                status_placeholder.empty()
-
-                # --- RENDER TELEMETRY DASHBOARD ---
-                with metrics_container.container():
-                    st.markdown("### 📊 Ragas Telemetry")
-                    m1, m2, m3 = st.columns(3)
-
-                    # Logic for color coding metrics
-                    def get_metric_class(val):
-                        if val >= 80:
-                            return ""
-                        elif val >= 50:
-                            return "warning"
-                        return "danger"
-
-                    with m1:
-                        st.markdown(
-                            f"""<div class="telemetry-card">
-                                <div class="telemetry-label">🎯 Context Precision</div>
-                                <div class="telemetry-value {get_metric_class(metrics["context"])}">{metrics["context"]:.1f}%</div>
-                                </div>""",
-                            unsafe_allow_html=True,
-                        )
-                    with m2:
-                        st.markdown(
-                            f"""<div class="telemetry-card">
-                                <div class="telemetry-label">🛡️ Faithfulness (Grounded)</div>
-                                <div class="telemetry-value {get_metric_class(metrics["faithfulness"])}">{metrics["faithfulness"]:.1f}%</div>
-                                </div>""",
-                            unsafe_allow_html=True,
-                        )
-                    with m3:
-                        st.markdown(
-                            f"""<div class="telemetry-card">
-                                <div class="telemetry-label">✨ Answer Relevancy</div>
-                                <div class="telemetry-value {get_metric_class(metrics["relevancy"])}">{metrics["relevancy"]:.1f}%</div>
-                                </div>""",
-                            unsafe_allow_html=True,
-                        )
-                    st.write("")
-
-                # --- RENDER REASONING ---
-                with logs_expander:
-                    st.markdown("#### ⚖️ Supervisor Judgments")
-                    st.info(f"**Faithfulness Analysis:** {reasoning.get('faith')}")
-                    st.info(f"**Relevancy Analysis:** {reasoning.get('rel')}")
-
-                # --- RENDER FINAL ANSWER ---
-                if final_generation:
-                    # ==========================================
-                    # CLEAN COPILOT CITATION FEATURE
-                    # Extracts clean, readable source file names
-                    # ==========================================
-                    citations = []
-                    for doc in state.get("documents", []):
-                        if hasattr(doc, "metadata"):
-                            meta = doc.metadata or {}
-                            # Prefer source_file, source, or document_section over internal hashes
-                            source = (
-                                meta.get("source_file")
-                                or meta.get("source")
-                                or meta.get("document_id")
-                            )
-                            if source:
-                                # Clean path to get just the filename if it's a full path
-                                source_name = os.path.basename(str(source))
-                                if source_name and source_name not in citations:
-                                    citations.append(source_name)
-
-                    if citations:
-                        source_badges = "`, `".join(
-                            citations[:4]
-                        )  # Show up to 4 clean sources
-                        if len(citations) > 4:
-                            source_badges += f"`, and {len(citations) - 4} more"
-
-                        final_generation += (
-                            f"\n\n---\n**📚 Sources:** `{source_badges}`"
-                        )
-
-                    answer_container.success(final_generation)
-                    st.session_state.messages.append(
-                        {"role": "assistant", "content": final_generation}
+        final_state: dict = {}
+        generation = ""
+        try:
+            for step in st.session_state.app.invoke(prompt):
+                for node_name, state in step.items():
+                    final_state.update(state)
+                    status_placeholder.markdown(
+                        f"<div class='terminal-status'>[WORKFLOW] {node_name.upper()}</div>",
+                        unsafe_allow_html=True,
                     )
-                else:
-                    if metrics["context"] == 0.0:
-                        answer_container.error(
-                            "❌ **Context Failure:** No relevant operational data was found in the Vector or Graph databases."
-                        )
-                    elif metrics["faithfulness"] == 0.0:
-                        answer_container.warning(
-                            "⚠️ **Hallucination Blocked:** The agent attempted to generate an answer not supported by the operational evidence."
-                        )
-                    else:
-                        answer_container.warning(
-                            "⚠️ No valid answer could be generated."
+                    if state.get("generation"):
+                        generation = state["generation"]
+                        answer_placeholder.markdown(generation)
+                    if node_name == "schedule_evaluation":
+                        status_placeholder.success(
+                            "Answer ready. RAGAS is running separately and will not delay this response."
                         )
 
-            except Exception as e:
-                st.error(f"❌ Pipeline crashed: {str(e)}")
+            status_placeholder.empty()
+            generation = str(final_state.get("generation", generation) or "")
+            generation_status = final_state.get("generation_status", "unknown")
+            selected_docs = final_state.get("selected_evidence", [])
+            evaluation_job_id = final_state.get("evaluation_job_id") or ""
+
+            with st.expander("🔍 View Retrieved Evidence & Diagnostics", expanded=False):
+                st.markdown(f"**System confidence:** {final_state.get('system_confidence', 'unknown')}")
+                st.caption(
+                    f"Vector retrieval: {final_state.get('vector_status', 'unknown')} · "
+                    f"Graph retrieval: {final_state.get('graph_status', 'unknown')}"
+                )
+                if final_state.get("generation_finish_reason"):
+                    st.caption(
+                        f"Answer model finish reason: {final_state.get('generation_finish_reason')} · "
+                        f"Token usage: {final_state.get('generation_token_usage') or 'unavailable'}"
+                    )
+                for title, key in (("📄 Vector Evidence", "vector_findings"), ("🕸️ Graph Evidence", "graph_findings")):
+                    findings = final_state.get(key, [])
+                    if findings:
+                        st.markdown(f"#### {title}")
+                        for index, finding in enumerate(findings, start=1):
+                            st.markdown(
+                                f"**{index}. {finding.get('source')}** · Method: `{finding.get('method')}` · "
+                                f"Score: `{finding.get('score', 'N/A')}`"
+                            )
+                            st.code(finding.get("content", ""), language="text")
+                st.markdown("#### ✅ Evidence selected for the answer")
+                if selected_docs:
+                    st.caption(f"The supervisor received {len(selected_docs)} source passages.")
+                    for document in selected_docs:
+                        st.markdown(f"**{_display_source_name(getattr(document, 'metadata', {}) or {})}**")
+                else:
+                    st.info("No source chunks were selected for answer generation.")
+                if final_state.get("vector_errors") or final_state.get("graph_errors"):
+                    st.markdown("#### ⚠️ Retrieval errors")
+                    if final_state.get("vector_errors"):
+                        st.caption("Vector / Chroma / BM25 / reranker")
+                        st.code(json.dumps(final_state["vector_errors"], ensure_ascii=False, indent=2, default=str), language="json")
+                    if final_state.get("graph_errors"):
+                        st.caption("Neo4j graph branch")
+                        st.code(json.dumps(final_state["graph_errors"], ensure_ascii=False, indent=2, default=str), language="json")
+                with st.expander("Chroma / vector branch raw results", expanded=False):
+                    st.code(json.dumps(final_state.get("vector_debug", []), ensure_ascii=False, indent=2, default=str), language="json")
+                with st.expander("Neo4j graph branch raw results", expanded=False):
+                    st.code(json.dumps(final_state.get("graph_debug", []), ensure_ascii=False, indent=2, default=str), language="json")
+
+            if generation_status == "no_evidence" and generation:
+                answer_placeholder.warning(generation)
+            elif generation_status == "error":
+                answer_placeholder.error(
+                    "Answer generation failed. " + str(final_state.get("generation_error", ""))
+                )
+            elif generation:
+                answer_placeholder.success(_assistant_message_with_sources(generation, selected_docs))
+            else:
+                answer_placeholder.warning("No valid answer was generated.")
+
+            message_content = _assistant_message_with_sources(generation, selected_docs) if generation else (
+                str(final_state.get("generation_error", "No answer was generated."))
+            )
+            message_record = {"role": "assistant", "content": message_content}
+            if evaluation_job_id:
+                message_record["evaluation_job_id"] = evaluation_job_id
+            st.session_state.messages.append(message_record)
+            message_index = len(st.session_state.messages) - 1
+
+            if evaluation_job_id:
+                _poll_ragas_job(st.session_state.app, evaluation_job_id, message_index)
+            elif final_state.get("evaluation_status") in {"error", "unavailable"}:
+                st.warning(final_state.get("evaluation_reason", "RAGAS is unavailable."))
+        except Exception as exc:
+            logger.exception("Interactive query failed")
+            st.error(f"Pipeline failed: {exc}")

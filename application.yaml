@@ -1,7 +1,82 @@
-collection_name: rag-chroma
-embedding_model: BAAI/bge-small-en-v1.5
-reranker_model: BAAI/bge-reranker-v2-m3
-# model: llama-3.3-70b-versatile
-model: llama-3.1-8b-instant
-retriever_fetch_k: 25
-rerank_top_k: 8
+# BGE-M3 uses a dedicated collection with its own vector dimension and model metadata.
+collection_name: rag-chroma-bge-m3
+legacy_collection_name: rag-chroma
+persist_directory: ./chroma_db
+
+models:
+  embedding: BAAI/bge-m3
+  embedding_device: cuda
+  embedding_max_seq_length: 512
+  embedding_batch_size: 8
+  reranker: BAAI/bge-reranker-v2-m3
+  reranker_device: cuda
+  reranker_max_length: 384
+  reranker_batch_size: 8
+  chat: openai/gpt-oss-20b
+
+retrieval:
+  # Dense + BM25 each return at most 12 candidates before RRF and BGE reranking.
+  fetch_k: 12
+  candidate_k: 12
+  per_plan_candidate_k: 5
+  top_k: 4
+  rrf_k: 60
+  bm25_k: 12
+
+  # Three grouped vector searches: event+investigation, procurement, follow-up.
+  # The graph branch runs once per question, not once per facet.
+  max_query_plans: 3
+
+  # Smaller, still multi-hop graph search.
+  graph_seed_entities: 2
+  graph_max_seed_terms: 10
+  graph_max_semantic_seed_attempts: 2
+  graph_paths: 5
+  graph_max_hops: 2
+  graph_path_fetch_multiplier: 2
+  graph_supporting_chunks: 3
+  graph_supporting_fetch_multiplier: 2
+
+  # Only used by the corrective retrieval pass after a measured low score.
+  supplemental_candidate_k: 16
+  supplemental_per_facet_limit: 4
+  supplemental_graph_chunks: 5
+
+  context_relevance_keep_fraction: 0.5
+  faithfulness_keep_fraction: 0.75
+
+generation:
+  # The answer stays concise by prompt, with room for complete multi-hop facts.
+  max_output_tokens: 640
+  max_context_chunks: 5
+  prompt_max_chars_per_chunk: 1400
+  debug_documents_per_stage: 8
+
+relationship_extraction:
+  max_output_tokens: 1024
+
+ingestion:
+  file_workers: 4
+  url_workers: 6
+  relationship_workers: 3
+  neo4j_write_batch_size: 250
+
+evaluation:
+  enabled: true
+  # Evaluation runs in a worker thread after the answer is returned.
+  background: true
+  request_timeout_seconds: 5
+  metric_timeout_seconds: 10
+  total_timeout_seconds: 24
+  provider: gemini_openai_compatible
+  model: gemini-3.5-flash-lite
+  base_url: https://generativelanguage.googleapis.com/v1beta/openai/
+  faithfulness_retry_threshold: 0.75
+  # Rubric-based RAGAS answer coverage is an ordinal 1–5 score.
+  answer_coverage_retry_threshold: 4.5
+  context_relevance_retry_threshold: 0.60
+  max_supervisor_retries: 1
+  # Faithfulness claim/verdict JSON should fit comfortably for the bounded answer size.
+  max_output_tokens: 1024
+
+prompts_file: prompts.yaml

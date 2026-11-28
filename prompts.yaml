@@ -1,26 +1,47 @@
 prompt_templates:
-  rag_chain: |
-    You are a document-grounded RAG assistant.
+  relationship_extraction: |
+    Extract only explicit relationships asserted by a single sentence in the text.
+    Use only supplied verified entities and allowed relation types. Do not infer causation.
+    Return JSON: {{"relationships":[{{"source":"exact entity name","target":"exact entity name","relation":"TYPE","exact_sentence":"verbatim sentence"}}]}}.
+    Entities: {entities_list}
+    Allowed relations: {allowed_relations}
+    Text: {chunk_text}
 
-    Answer the user's question using only the supplied evidence.
+  supervisor: |
+    Answer the industrial operations question directly from the supplied evidence.
 
-    Rules:
-    1. Prefer VECTOR CONTEXT for detailed wording and direct evidence.
-    2. Use GRAPH CONTEXT only when it is relevant and supported by its cited source chunks.
-    3. Do not invent facts, names, dates, numbers, or relationships.
-    4. If the evidence does not contain the answer, say:
-       "I do not have enough information in the retrieved documents to answer that."
-    5. Do not mention internal systems such as Chroma, BM25, CrossEncoder,
-       Neo4j, GraphRAG, vector context, or graph context.
-    6. Keep the answer direct and concise.
+    Output rules:
+    - Put the answer first. Use one short paragraph or up to 4 compact bullets.
+    - Use plain text or bullets; do not use bold/italic Markdown formatting.
+    - Finish every sentence and bullet completely. Never leave a value, citation, or formatting marker unfinished.
+    - Do not restate the question, write an executive summary, or repeat evidence.
+    - Answer every explicitly requested information group. For a trace/investigation
+      question, separate event readings, inspection/investigation findings, requested
+      parts and delivery dates, and unresolved/pending follow-up when those are asked.
+    - For requested parts and delivery timing, search the supplied procurement, work-order,
+      email, incident-review, and follow-up passages. If a passage states "Requested item"
+      or "Requested delivery", include that exact item/date. Do not replace an explicit
+      requested date with "not provided" or imply it was actually delivered.
+    - Distinguish a requested delivery date from an actual/confirmed delivery date.
+      Preserve all necessary values, dates, identifiers, caveats, and contradictions.
+    - Source-chunk text is direct evidence. Graph paths are relationships supported by
+      graph claims, not direct quotations.
+    - Never invent facts, causality, or confidence from retrieval scores. Do not include
+      citations, source references, chunk identifiers, or document identifiers inline or in
+      brackets; the interface appends a document-only Sources line.
+    - If sources disagree, state the disagreement. If evidence is missing, say exactly
+      what cannot be established.
+
+    {retry_guidance}
 
     USER QUESTION:
     {question}
 
-    VECTOR CONTEXT:
-    {vector_context}
+    DIRECT SOURCE EVIDENCE (up to {max_context_chunks} selected passages; source labels are document filenames only):
+    {vector_evidence}
 
-    GRAPH CONTEXT:
-    {graph_context}
+    GRAPH-DERIVED EVIDENCE (Neo4j paths and supporting chunks):
+    {graph_evidence}
 
     ANSWER:
+

@@ -3,10 +3,16 @@ import logging
 import os
 import re
 import json
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
-import fitz  # PyMuPDF
+try:
+    import fitz  
+except ImportError:
+    fitz = None
 from bs4 import BeautifulSoup
 from langchain_core.documents import Document
 from langchain_community.document_loaders import (
@@ -14,9 +20,10 @@ from langchain_community.document_loaders import (
     TextLoader,
     UnstructuredMarkdownLoader,
     Docx2txtLoader,
-    CSVLoader,  # <-- ADDED CSV LOADER
+    CSVLoader,  
 )
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from telemetry import log_latency, record_timing
 
 logger = logging.getLogger(__name__)
 
@@ -32,9 +39,14 @@ class DocumentLoaderSplitter:
     - Neo4j GraphRAG source tracing
     """
 
-    def __init__(self, urls=None, file_paths=None, chunk_size=1000, chunk_overlap=200):
+    def __init__(self, urls=None, file_paths=None, chunk_size=1000, chunk_overlap=200,
+                 max_file_workers=4, max_url_workers=6, timeout_seconds=30):
         self.urls = urls or []
         self.file_paths = file_paths or []
+        self.max_file_workers = max(1, min(int(max_file_workers), 16))
+        self.max_url_workers = max(1, min(int(max_url_workers), 16))
+        self.timeout_seconds = max(1, int(timeout_seconds))
+        self.load_errors: list[dict[str, str]] = []
 
         # This splitter is used ONLY when one already-identified section is too large.
         # It never combines unrelated sections.
@@ -45,32 +57,44 @@ class DocumentLoaderSplitter:
             separators=["\n\n", "\n", ". ", " ", ""],
         )
 
+    @log_latency
     def load_and_split(self) -> list[Document]:
         """
         Main public method used by rag_app.py to trigger parsing.
         """
+        self.load_errors = []
         structured_documents = []
-
-        for url in self.urls:
-            try:
-                structured_documents.extend(self._load_url(url))
-            except Exception as exc:
-                logger.exception("Failed to load URL: %s", url)
-                raise RuntimeError(f"Failed to load URL '{url}': {exc}") from exc
-
-        for file_path in self.file_paths:
-            # --- THE FIX: REMOVED THE HARD CSV SKIP ---
-            # All files (PDF, TXT, MD, CSV, JSON) are now passed to _load_file
-            try:
-                structured_documents.extend(self._load_file(file_path))
-            except Exception as exc:
-                logger.exception("Failed to load file: %s", file_path)
-                raise RuntimeError(f"Failed to load file '{file_path}': {exc}") from exc
+        structured_documents.extend(self._load_many(self.urls, self._load_url, self.max_url_workers, "url"))
+        structured_documents.extend(self._load_many(self.file_paths, self._load_file, self.max_file_workers, "file"))
 
         if not structured_documents:
+            if self.load_errors:
+                summary = "; ".join(item["error"] for item in self.load_errors[:5])
+                raise RuntimeError(f"No sources loaded successfully ({len(self.load_errors)} failed): {summary}")
             return []
 
+        # Attach stable source metadata and a true raw-file hash once per logical
+        # source so the synchronizer can distinguish parser output from file identity.
+        grouped: dict[str, list[Document]] = {}
+        for section in structured_documents:
+            key=str(section.metadata.get("document_id") or section.metadata.get("source") or "unknown")
+            grouped.setdefault(key,[]).append(section)
+        for sections in grouped.values():
+            metadata=sections[0].metadata
+            source=str(metadata.get("source_file") or metadata.get("source") or "unknown")
+            if os.path.isfile(source):
+                with open(source,"rb") as handle:
+                    file_hash=hashlib.sha256(handle.read()).hexdigest()
+            else:
+                file_hash=hashlib.sha256("\n\x00\n".join(doc.page_content for doc in sections).encode("utf-8")).hexdigest()
+            for section in sections:
+                section.metadata.update({"source_uri":source,"filename":Path(source).name or source,
+                    "file_hash":file_hash,"parser_version":"document-loader-v2","chunker_version":"structure-overlap-v2"})
+
+        chunk_started = time.perf_counter()
         chunked_documents = self._split_sections_into_chunks(structured_documents)
+        record_timing("chunking", time.perf_counter() - chunk_started,
+                      section_count=len(structured_documents), chunk_count=len(chunked_documents))
 
         logger.info(
             "Created %d metadata-rich chunks from %d structured sections.",
@@ -79,6 +103,40 @@ class DocumentLoaderSplitter:
         )
 
         return chunked_documents
+
+    def _load_many(self, sources, loader, workers: int, kind: str) -> list[Document]:
+        if not sources:
+            return []
+        results: dict[int, list[Document]] = {}
+        started = time.perf_counter()
+        failures = 0
+        with ThreadPoolExecutor(max_workers=min(workers, len(sources)), thread_name_prefix=f"{kind}-loader") as pool:
+            pending = {}
+            for index, source in enumerate(sources):
+                source_started = time.perf_counter()
+                pending[pool.submit(loader, source)] = (index, source, source_started)
+            for future in as_completed(pending):
+                index, source, source_started = pending[future]
+                try:
+                    results[index] = future.result()
+                    if kind == "file":
+                        source_path = str(Path(str(source)).resolve())
+                        for document in results[index]:
+                            document.metadata["source_uri"] = source_path
+                            document.metadata["source_file"] = source_path
+                            document.metadata["filename"] = Path(source_path).name
+                    record_timing("document_parse", time.perf_counter() - source_started,
+                                  source_kind=kind, section_count=len(results[index]))
+                except Exception as exc:
+                    failures += 1
+                    label = Path(str(source)).name if kind == "file" else (urlsplit(str(source)).hostname or "web source")
+                    logger.error("Failed to load %s %s (%s)", kind, label, type(exc).__name__)
+                    safe_source = label
+                    self.load_errors.append({"kind": kind, "source": safe_source,
+                                             "error": f"{type(exc).__name__}: source could not be loaded"})
+        record_timing(f"{kind}_loading", time.perf_counter() - started,
+                      source_count=len(sources), succeeded_count=len(results), failed_count=failures)
+        return [document for index in sorted(results) for document in results[index]]
 
     # -------------------------------------------------------------------------
     # FILE LOADING ROUTER
@@ -93,8 +151,10 @@ class DocumentLoaderSplitter:
         if extension == ".pdf":
             return self._load_pdf(file_path)
 
-        if extension in {".docx", ".doc"}:
+        if extension == ".docx":
             return self._load_docx(file_path)
+        if extension == ".doc":
+            raise ValueError("Legacy .doc files are unsupported; convert to .docx, PDF, or TXT first")
 
         if extension in {".txt", ".md"}:
             return self._load_txt(file_path)
@@ -108,7 +168,7 @@ class DocumentLoaderSplitter:
 
         raise ValueError(
             f"Unsupported file extension '{extension}'. "
-            "Supported: PDF, DOCX, DOC, TXT, MD, JSON, CSV."
+            "Supported: PDF, DOCX, TXT, MD, JSON, CSV."
         )
 
     # -------------------------------------------------------------------------
@@ -187,7 +247,7 @@ class DocumentLoaderSplitter:
                     )
                 )
         except Exception as e:
-            logger.error("Failed to parse JSON %s: %s", file_path, e)
+            raise ValueError(f"Failed to parse JSON file {Path(file_path).name}: {e}") from e
 
         return sections
 
@@ -253,6 +313,8 @@ class DocumentLoaderSplitter:
 
     def _load_pdf(self, file_path: str) -> list[Document]:
         logger.info("Loading PDF with PyMuPDF: %s", file_path)
+        if fitz is None:
+            raise RuntimeError("PDF parsing requires the configured PyMuPDF dependency")
 
         document_id = self._make_document_id(file_path)
         source_name = os.path.basename(file_path)
@@ -308,7 +370,7 @@ class DocumentLoaderSplitter:
 
         response = requests.get(
             url,
-            timeout=30,
+            timeout=self.timeout_seconds,
             headers={
                 "User-Agent": (
                     "CorrectiveRAG/1.0 (document retrieval and GraphRAG indexing)"
@@ -447,9 +509,21 @@ class DocumentLoaderSplitter:
                 continue
 
             child_chunks = self.section_splitter.split_text(section_text)
+            search_from = 0
 
             for chunk_index, chunk_text in enumerate(child_chunks):
                 metadata = dict(section_document.metadata)
+
+                # Preserve section-local character ranges so later direct chunk edits
+                # can identify which overlapping windows actually intersect a change.
+                offset = section_text.find(chunk_text.strip(), search_from)
+                if offset < 0:
+                    offset = section_text.find(chunk_text.strip())
+                if offset < 0:
+                    offset = 0
+                metadata["start_char"] = offset
+                metadata["end_char"] = offset + len(chunk_text.strip())
+                search_from = max(offset + 1, metadata["end_char"] - self.section_splitter._chunk_overlap)
 
                 metadata["chunk_index_in_section"] = chunk_index
                 metadata["global_chunk_id"] = global_chunk_id
