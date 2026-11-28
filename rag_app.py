@@ -13,25 +13,47 @@ from dotenv import load_dotenv
 
 APP_DIR = Path(__file__).resolve().parent
 
-# Hugging Face Hub snapshots use symlinks from snapshot files into a shared
-# blobs directory. Google Drive's mounted filesystem may preserve those links
-# as tiny text pointer files, which makes tokenizers report errors such as
-# "Error parsing line ../../blobs/...". Keep the active Hub cache on Colab's
-# local filesystem; the persistent Chroma database and telemetry remain on Drive.
-if APP_DIR == Path("/content") and Path("/content/drive").is_dir():
+# Keep Hugging Face weights across Colab disconnects/runtime resets.
+# Google Drive's FUSE mount can mishandle the Hub's normal snapshot symlinks,
+# so use its no-symlink cache mode and store the real files on Drive.
+# If Drive is not mounted, fall back to /content and report that the cache is
+# temporary; users must mount Drive before starting PlantOps for persistence.
+HF_CACHE_PERSISTENT = False
+_drive_my_drive = Path(os.getenv("PLANTOPS_DRIVE_MYDRIVE", "/content/drive/MyDrive")).expanduser()
+if Path("/content").is_dir() and _drive_my_drive.is_dir():
+    _runtime_hf_cache = Path(os.getenv(
+        "PLANTOPS_HF_CACHE_DIR", str(_drive_my_drive / "PlantOps_Model_Cache")
+    )).expanduser()
+    HF_CACHE_PERSISTENT = True
+elif Path("/content").is_dir():
     _runtime_hf_cache = Path("/content/huggingface_cache")
+else:
+    _runtime_hf_cache = None
+
+if _runtime_hf_cache is not None:
     _runtime_hf_cache.mkdir(parents=True, exist_ok=True)
+    _hub_cache = _runtime_hf_cache / "hub"
+    _hub_cache.mkdir(parents=True, exist_ok=True)
     os.environ["HF_HOME"] = str(_runtime_hf_cache)
-    os.environ["HF_HUB_CACHE"] = str(_runtime_hf_cache / "hub")
-    os.environ["HUGGINGFACE_HUB_CACHE"] = str(_runtime_hf_cache / "hub")
-    os.environ["TRANSFORMERS_CACHE"] = str(_runtime_hf_cache / "hub")
+    os.environ["HF_HUB_CACHE"] = str(_hub_cache)
+    os.environ["HUGGINGFACE_HUB_CACHE"] = str(_hub_cache)
+    os.environ["TRANSFORMERS_CACHE"] = str(_hub_cache)
+    # On a Drive/FUSE filesystem, materialize files instead of relying on
+    # symlinks from snapshots into the blobs directory.
+    if HF_CACHE_PERSISTENT:
+        os.environ["HF_HUB_DISABLE_SYMLINKS"] = "1"
+        os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
+
+HF_CACHE_DIRECTORY = os.getenv(
+    "HF_HOME", str(Path.home() / ".cache" / "huggingface")
+)
 
 import document_loader
 import vectorstore_retriever
 import workflow
 import yaml_reader
 from embeddings import LocalSentenceTransformerEmbeddings
-from graph_builder import GraphBuilder
+from graph_builder import GraphBuilder, load_gliner_model
 from graph_vectors import ChromaChunkAdapter
 from telemetry import log_latency, record_timing
 
@@ -240,6 +262,7 @@ class App:
         self.agent_helper = None
         self.agent_bundle = None
         self.gliner_model = None
+        self.ingestion_model_error = None
         self.vector_store_retriever = None
         self.app = None
         self.workflow_manager = None
@@ -303,6 +326,10 @@ class App:
                 progress_callback=self.progress_callback,
             )
             self._initialize_pipeline()
+            # Preload the ingestion-only local entity extractor now, while the
+            # user is explicitly starting the backend. Ingestion no longer pays
+            # the first GLiNER/DeBERTa download and initialization penalty.
+            self._preload_ingestion_model()
             record_timing(
                 "backend_initialization", time.perf_counter() - startup_started,
                 status="ok",
@@ -401,6 +428,31 @@ class App:
                 "records were changed. Verify NEO4J_URI and Aura DNS/connectivity, "
                 "then reconnect and retry."
             ) from exc
+
+    def _preload_ingestion_model(self) -> bool:
+        """Load GLiNER during backend startup and retain its weights on disk.
+
+        A failed preload does not disable read-only RAG. It is surfaced in
+        health_status(), and ingest() refuses to start until the model loads.
+        """
+        if self.gliner_model is not None:
+            self.ingestion_model_error = None
+            return True
+        try:
+            self.gliner_model = _timed_initialization(
+                "gliner_ingestion_model_load",
+                lambda: load_gliner_model(self.embedding_model),
+                progress_callback=self.progress_callback,
+            )
+            if self.gliner_model is None:
+                raise RuntimeError("GLiNER loader returned no model")
+            self.ingestion_model_error = None
+            return True
+        except Exception as exc:
+            self.gliner_model = None
+            self.ingestion_model_error = f"{type(exc).__name__}: {exc}"
+            logger.exception("Could not preload the GLiNER ingestion model")
+            return False
 
     def _initialize_pipeline(self):
         if self.embedding_model is None:
@@ -508,6 +560,12 @@ class App:
             return {"documents_processed": 0, "documents_failed": 0, "message": "No sources provided"}
         if self.vector_store_retriever is None:
             self._initialize_pipeline()
+        if self.gliner_model is None and not self._preload_ingestion_model():
+            raise RuntimeError(
+                "Ingestion is blocked because GLiNER could not be loaded during startup: "
+                f"{self.ingestion_model_error or 'unknown model-loading error'}. "
+                "Check the persistent Hugging Face cache and GPU memory, then reconnect."
+            )
 
         # The synchronization protocol stages Chroma revisions together with
         # Neo4j provenance. Do not silently downgrade ingestion to vector-only.
@@ -528,6 +586,7 @@ class App:
 
         adapter = ChromaChunkAdapter(self.vector_store_retriever.vectorstore, self.embedding_model)
         builder = None
+        synchronization_started = False
         try:
             builder = GraphBuilder(
                 embedding_engine=self.embedding_model,
@@ -540,13 +599,25 @@ class App:
                 prompts_file=self.config.get("prompts_file", "prompts.yaml"),
             )
             self.gliner_model = builder.gliner_model
+            synchronization_started = True
             report = builder.build_graph(documents, replace_by_filename=replace_by_filename)
             report["load_errors"] = load_errors
-            if report.get("chunks_processed", 0) > 0:
-                self.vector_store_retriever.refresh_sparse_index()
+            # Rebuild from Chroma after every completed synchronization attempt.
+            # A same-size replacement can keep collection.count() unchanged, so
+            # the old persistent BM25 snapshot is not a safe cache hit.
+            if report.get("documents_processed", 0) or report.get("documents_failed", 0):
+                self.vector_store_retriever.refresh_sparse_index(force=True)
             return report
         except Exception:
             logger.exception("Document synchronization could not complete")
+            # GraphBuilder can fail after changing the active vector revision
+            # (for example, during post-activation cleanup). Refresh the sparse
+            # corpus from Chroma before allowing subsequent queries.
+            if synchronization_started and self.vector_store_retriever is not None:
+                try:
+                    self.vector_store_retriever.refresh_sparse_index(force=True)
+                except Exception:
+                    logger.exception("Could not reconcile BM25 after failed document synchronization")
             raise
         finally:
             if builder:
@@ -571,7 +642,14 @@ class App:
         builder = GraphBuilder(embedding_engine=self.embedding_model, vector_adapter=adapter, initialize_models=False)
         try:
             result = builder.update_chunk(document_id, chunk_id, new_text, metadata)
-            self.vector_store_retriever.refresh_sparse_index()
+        except Exception:
+            try:
+                self.vector_store_retriever.refresh_sparse_index(force=True)
+            except Exception:
+                logger.exception("Could not reconcile BM25 after failed chunk update")
+            raise
+        else:
+            self.vector_store_retriever.refresh_sparse_index(force=True)
             return result
         finally:
             builder.close()
@@ -584,7 +662,14 @@ class App:
         builder = GraphBuilder(embedding_engine=self.embedding_model, vector_adapter=adapter, initialize_models=False)
         try:
             result = builder.delete_document(document_id)
-            self.vector_store_retriever.refresh_sparse_index()
+        except Exception:
+            try:
+                self.vector_store_retriever.refresh_sparse_index(force=True)
+            except Exception:
+                logger.exception("Could not reconcile BM25 after failed document deletion")
+            raise
+        else:
+            self.vector_store_retriever.refresh_sparse_index(force=True)
             return result
         finally:
             builder.close()
@@ -620,17 +705,31 @@ class App:
         return self.app.stream(state, stream_mode="updates")
 
     def clear(self):
-        """Disconnect in-memory clients; persisted Chroma/Neo4j data is retained."""
+        """Release in-memory/GPU objects; persistent model and database files remain."""
         if self.workflow_manager:
             self.workflow_manager.close()
         self.vector_store_retriever = None
         self.workflow_manager = None
         self.app = None
         self.gliner_model = None
+        self.embedding_model = None
+        self.agent_bundle = None
+        self.agent_helper = None
+        self.ingestion_model_error = None
         self.startup_error = None
         self.neo4j_schema_ready = False
         self.neo4j_error = None
         self.neo4j_recovery_report = None
+        # This deliberately does NOT delete HF_HOME. The model weights remain
+        # cached on Drive and are reused when the next chat reconnects.
+        try:
+            import gc
+            gc.collect()
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            logger.debug("GPU cache cleanup was unavailable", exc_info=True)
 
     @log_latency
     def health_status(self) -> dict:
@@ -689,6 +788,10 @@ class App:
                 if getattr(self.embedding_model, "model_name", None) == "BAAI/bge-m3"
                 else "unavailable"
             ),
+            "ingestion_model": "ready" if self.gliner_model is not None else "unavailable",
+            "ingestion_model_error": self.ingestion_model_error,
+            "model_cache_directory": HF_CACHE_DIRECTORY,
+            "model_cache_persistent": HF_CACHE_PERSISTENT,
             "reranker": (
                 self.vector_store_retriever.reranker.status
                 if self.vector_store_retriever else "unavailable"

@@ -245,7 +245,7 @@ class WorkflowManager:
         """Build bounded plans without dropping a facet explicitly requested by the user."""
         question = str(state.get("question", "") or "").strip()
         lowered = question.casefold()
-        industrial_pattern = r"\b([A-Za-z]{1,4}-\d{3,6}|ISO\s?\d{4,5}|Clause\s\d(?:\.\d)?|SAP-\d{4,6})\b"
+        industrial_pattern = r"\b([A-Za-z]{1,4}-\d{3,10}|ISO\s?\d{4,5}|Clause\s\d(?:\.\d)?|SAP-\d{4,10})\b"
         entities = list(dict.fromkeys(
             item.upper() for item in re.findall(industrial_pattern, question, re.IGNORECASE)
         ))
@@ -679,6 +679,40 @@ class WorkflowManager:
                 ):
                     metadata["correction_relevance_score"] = incoming["correction_relevance_score"]
 
+        # Purchase-order questions are exact-record lookups, not broad semantic
+        # searches. Exclude similarly named records (for example PO-250406 when
+        # the user asked for PO-2504406) from the answer context entirely.
+        requested_po_ids = list(dict.fromkeys(re.findall(
+            r"\bPO-\d{3,10}\b", str(state.get("question", "")), re.IGNORECASE
+        )))
+        if requested_po_ids:
+            exact_po_candidates: dict[str, Document] = {}
+            for key, document in candidates.items():
+                metadata = document.metadata or {}
+                searchable = " ".join((
+                    document.page_content,
+                    str(metadata.get("filename", "")),
+                    str(metadata.get("source", "")),
+                    str(metadata.get("document_id", "")),
+                ))
+                if any(re.search(
+                    r"(?<![A-Za-z0-9])" + re.escape(po_id) + r"(?![A-Za-z0-9])",
+                    searchable,
+                    re.IGNORECASE,
+                ) for po_id in requested_po_ids):
+                    exact_po_candidates[key] = document
+            if not exact_po_candidates:
+                record_timing(
+                    "global_evidence_selection", time.perf_counter() - started,
+                    candidate_count=len(candidates), result_count=0,
+                    status="no_exact_purchase_order_evidence",
+                )
+                return [], (
+                    "No retrieved source passage explicitly matched the requested "
+                    f"purchase order identifier(s): {', '.join(requested_po_ids)}"
+                )
+            candidates = exact_po_candidates
+
         unscored = [
             doc for doc in candidates.values()
             if (doc.metadata or {}).get("rerank_score") is None
@@ -835,6 +869,27 @@ class WorkflowManager:
             return json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
 
         graph_paths = [item for item in graph_findings if item.get("method") == "Graph-derived path"][:3]
+        requested_po_ids = list(dict.fromkeys(re.findall(
+            r"\bPO-\d{3,10}\b", str(question), re.IGNORECASE
+        )))
+        if requested_po_ids:
+            # Exact PO lookups must constrain graph-derived paths as well as
+            # vector chunks. Otherwise an unrelated active path (for example
+            # PO-250406) can bypass the exact-document filter above and still
+            # enter the supervisor prompt.
+            def _matches_requested_po(finding):
+                searchable = " ".join(str(finding.get(field, "")) for field in (
+                    "content", "source", "evidence_id", "claim_ids"
+                ))
+                return any(re.search(
+                    r"(?<![A-Za-z0-9])" + re.escape(po_id) + r"(?![A-Za-z0-9])",
+                    searchable,
+                    re.IGNORECASE,
+                ) for po_id in requested_po_ids)
+
+            graph_findings = [finding for finding in graph_findings if _matches_requested_po(finding)]
+            graph_paths = [finding for finding in graph_paths if _matches_requested_po(finding)]
+
         if not selected and not graph_paths:
             # Do not spend an answer-model call inventing a reply when both
             # retrieval branches supplied no usable source passage or graph path.

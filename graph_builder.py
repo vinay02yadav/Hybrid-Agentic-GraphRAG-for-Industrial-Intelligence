@@ -47,6 +47,90 @@ def _norm(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", value.casefold())
 
 
+def load_gliner_model(embedding_engine, model_id: str = "urchade/gliner_medium-v2.1"):
+    """Download/load GLiNER and its transformer backbone before ingestion.
+
+    The Hugging Face cache location is configured by rag_app before this module
+    is imported. In Colab it points to the persistent Drive cache with symlinks
+    disabled, so clearing the chat releases RAM but does not remove weights.
+    """
+    if embedding_engine is None:
+        raise ValueError("GLiNER preload requires the shared embedding engine")
+
+    gpu_required = getattr(embedding_engine, "device", None) == "cuda"
+    gliner_model = None
+    try:
+        from gliner import GLiNER
+
+        if gpu_required:
+            # Load the weights directly onto CUDA. Loading on CPU and moving
+            # afterward increases peak host memory and hides placement errors.
+            import torch
+            if not torch.cuda.is_available():
+                raise RuntimeError("PyTorch reports that CUDA is unavailable")
+            gliner_model = GLiNER.from_pretrained(model_id, map_location="cuda")
+        else:
+            gliner_model = GLiNER.from_pretrained(model_id)
+
+        parameters = getattr(gliner_model, "parameters", None)
+        first_parameter = next(parameters(), None) if callable(parameters) else None
+        model_device = getattr(gliner_model, "device", None)
+        if gpu_required and (
+            first_parameter is None
+            or first_parameter.device.type != "cuda"
+            or (model_device is not None and str(model_device).split(":")[0] != "cuda")
+        ):
+            gliner_model = None
+            raise RuntimeError("GLiNER loaded, but its model parameters are not on CUDA")
+    except Exception as cached_load_error:
+        gliner_model = None
+        if gpu_required:
+            # Retry once after a potentially interrupted/corrupt cached download.
+            # The Hub cache is Drive-backed in Colab and configured for ordinary
+            # files rather than symlinks by rag_app.py.
+            try:
+                import gc
+                import torch
+                from huggingface_hub import snapshot_download
+                from gliner import GLiNER
+
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                cache_dir = os.getenv("HF_HUB_CACHE") or None
+                local_snapshot = snapshot_download(
+                    repo_id=model_id,
+                    cache_dir=cache_dir,
+                    force_download=True,
+                )
+                gliner_model = GLiNER.from_pretrained(local_snapshot, map_location="cuda")
+                parameters = getattr(gliner_model, "parameters", None)
+                first_parameter = next(parameters(), None) if callable(parameters) else None
+                model_device = getattr(gliner_model, "device", None)
+                if (
+                    first_parameter is None
+                    or first_parameter.device.type != "cuda"
+                    or (model_device is not None and str(model_device).split(":")[0] != "cuda")
+                ):
+                    gliner_model = None
+                    raise RuntimeError("fresh GLiNER checkpoint did not load onto CUDA")
+            except Exception as fresh_load_error:
+                gliner_model = None
+                logger.exception("GLiNER CUDA loading failed for %s", model_id)
+                raise RuntimeError(
+                    f"CUDA is mandatory for local entity extraction. Could not load {model_id} "
+                    f"on the GPU. Cached-load error: {type(cached_load_error).__name__}: "
+                    f"{cached_load_error}. Forced-download retry error: "
+                    f"{type(fresh_load_error).__name__}: {fresh_load_error}"
+                ) from fresh_load_error
+        else:
+            logger.warning(
+                "GLiNER unavailable; structured identifiers remain enabled: %s",
+                cached_load_error,
+            )
+    return gliner_model
+
+
 class GraphBuilder:
     """Synchronize document revisions without rebuilding unrelated documents.
 
@@ -94,83 +178,7 @@ class GraphBuilder:
 
     def _initialize_extractors(self, temperature: float):
         if self.gliner_model is None:
-            gpu_required = getattr(self.embedding_engine, "device", None) == "cuda"
-            model_id = "urchade/gliner_medium-v2.1"
-            try:
-                from gliner import GLiNER
-
-                if gpu_required:
-                    # Load the weights directly onto CUDA. Loading on CPU and
-                    # moving afterward increases peak host memory and can hide
-                    # the actual device-placement failure behind a generic error.
-                    import torch
-                    if not torch.cuda.is_available():
-                        raise RuntimeError("PyTorch reports that CUDA is unavailable")
-                    self.gliner_model = GLiNER.from_pretrained(
-                        model_id, map_location="cuda"
-                    )
-                else:
-                    self.gliner_model = GLiNER.from_pretrained(model_id)
-
-                parameters = getattr(self.gliner_model, "parameters", None)
-                first_parameter = next(parameters(), None) if callable(parameters) else None
-                model_device = getattr(self.gliner_model, "device", None)
-                if gpu_required and (
-                    first_parameter is None
-                    or first_parameter.device.type != "cuda"
-                    or (model_device is not None and str(model_device).split(":")[0] != "cuda")
-                ):
-                    self.gliner_model = None
-                    raise RuntimeError("GLiNER loaded, but its model parameters are not on CUDA")
-            except Exception as cached_load_error:
-                self.gliner_model = None
-                if gpu_required:
-                    # A partial Hugging Face download can remain cached after
-                    # an interrupted Colab session. Retry once from a forced
-                    # snapshot download, then report both failures if it still
-                    # cannot load. This does not permit CPU fallback.
-                    try:
-                        import gc
-                        import torch
-                        from huggingface_hub import snapshot_download
-                        from gliner import GLiNER
-
-                        gc.collect()
-                        if torch.cuda.is_available():
-                            torch.cuda.empty_cache()
-                        cache_dir = os.getenv("HF_HUB_CACHE") or None
-                        local_snapshot = snapshot_download(
-                            repo_id=model_id,
-                            cache_dir=cache_dir,
-                            force_download=True,
-                        )
-                        self.gliner_model = GLiNER.from_pretrained(
-                            local_snapshot, map_location="cuda"
-                        )
-                        parameters = getattr(self.gliner_model, "parameters", None)
-                        first_parameter = next(parameters(), None) if callable(parameters) else None
-                        model_device = getattr(self.gliner_model, "device", None)
-                        if (
-                            first_parameter is None
-                            or first_parameter.device.type != "cuda"
-                            or (model_device is not None and str(model_device).split(":")[0] != "cuda")
-                        ):
-                            self.gliner_model = None
-                            raise RuntimeError("fresh GLiNER checkpoint did not load onto CUDA")
-                    except Exception as fresh_load_error:
-                        self.gliner_model = None
-                        logger.exception("GLiNER CUDA loading failed for %s", model_id)
-                        raise RuntimeError(
-                            f"CUDA is mandatory for local entity extraction. Could not load {model_id} "
-                            f"on the GPU. Cached-load error: {type(cached_load_error).__name__}: "
-                            f"{cached_load_error}. Forced-download retry error: "
-                            f"{type(fresh_load_error).__name__}: {fresh_load_error}"
-                        ) from fresh_load_error
-                else:
-                    logger.warning(
-                        "GLiNER unavailable; structured identifiers remain enabled: %s",
-                        cached_load_error,
-                    )
+            self.gliner_model = load_gliner_model(self.embedding_engine)
         if self.relation_chain is None and os.getenv("GROQ_API_KEY"):
             try:
                 from langchain_core.output_parsers import JsonOutputParser

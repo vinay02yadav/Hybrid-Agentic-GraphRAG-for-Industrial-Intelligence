@@ -187,11 +187,13 @@ with st.sidebar:
 
     if app is None:
         st.info(
-            "The UI is running. Connect when you are ready to initialize "
-            "the GPU models and database pipeline."
+            "The first connection loads BGE-M3, the BGE reranker, and GLiNER "
+            "(including its DeBERTa backbone) for both retrieval and ingestion. "
+            "When Google Drive is mounted, downloaded weights are cached there "
+            "and reused after disconnects and new chats."
         )
         if st.button(
-            "⚡ Load Existing Database",
+            "⚡ Load Models + Existing Database",
             type="primary",
             use_container_width=True,
         ):
@@ -215,8 +217,8 @@ with st.sidebar:
                                 progress_callback=_show_initialization_stage
                             )
                         st.session_state.app = _backend_holder["app"]
-                    # App construction initializes models and connects to the
-                    # configured stores. Do not initialize the pipeline twice.
+                    # App construction initializes retrieval models AND the
+                    # GLiNER ingestion extractor before returning to the UI.
                     health = st.session_state.app.health_status()
                     st.session_state.ingested = (
                         health.get("active_vector_chunks", 0) > 0
@@ -224,35 +226,47 @@ with st.sidebar:
                     if (
                         health.get("neo4j") == "ready"
                         and health.get("neo4j_schema") == "ready"
+                        and health.get("ingestion_model") == "ready"
                     ):
-                        initialization_label = "GPU, Chroma, and Neo4j are ready."
+                        initialization_label = "Retrieval and ingestion models, Chroma, and Neo4j are ready."
+                    elif health.get("ingestion_model") != "ready":
+                        initialization_label = "Retrieval is initialized; GLiNER ingestion model needs attention."
                     else:
                         initialization_label = (
-                            "GPU and Chroma vector retrieval are ready; Neo4j is unavailable."
+                            "GPU retrieval and ingestion models are ready; Neo4j is unavailable."
                         )
                     initialization_status.update(
                         label=initialization_label, state="complete"
                     )
-                if (
-                    health.get("neo4j") == "ready"
-                    and health.get("neo4j_schema") == "ready"
-                ):
-                    st.success("GPU models, Chroma, and Neo4j are ready.")
+                if health.get("ingestion_model") == "ready":
+                    st.success("BGE-M3, BGE reranker, and GLiNER are loaded for retrieval and ingestion.")
                 else:
-                    if health.get("neo4j") == "ready":
-                        st.warning(
-                            "GPU models, Chroma, and the Neo4j connection are ready, but "
-                            "Neo4j schema/recovery initialization is incomplete. Existing "
-                            "vector-backed questions can still run; ingestion is disabled."
-                        )
-                    else:
-                        st.warning(
-                            "GPU models and Chroma vector retrieval are ready, but Neo4j is "
-                            "unavailable. Existing vector-backed questions can still run; "
-                            "new ingestion and graph retrieval require Neo4j connectivity."
-                        )
-                    if health.get("neo4j_error"):
-                        st.caption(f"Neo4j diagnostic: {health['neo4j_error']}")
+                    st.error("GLiNER did not load. Document ingestion is not ready.")
+                    if health.get("ingestion_model_error"):
+                        st.caption(f"GLiNER diagnostic: {health['ingestion_model_error']}")
+
+                if health.get("model_cache_persistent"):
+                    st.caption(f"Persistent Hugging Face model cache: {health.get('model_cache_directory')}")
+                else:
+                    st.warning(
+                        "Google Drive was not detected. Model downloads are currently cached "
+                        "on the temporary Colab runtime and may need downloading again after a runtime reset."
+                    )
+
+                if health.get("neo4j") == "ready" and health.get("neo4j_schema") == "ready":
+                    st.success("Chroma and Neo4j are ready.")
+                elif health.get("neo4j") == "ready":
+                    st.warning(
+                        "Neo4j is connected, but schema/recovery initialization is incomplete. "
+                        "Existing vector-backed questions can still run; ingestion is disabled."
+                    )
+                else:
+                    st.warning(
+                        "Neo4j is unavailable. Existing vector-backed questions can still run; "
+                        "new ingestion and graph retrieval require Neo4j connectivity."
+                    )
+                if health.get("neo4j_error"):
+                    st.caption(f"Neo4j diagnostic: {health['neo4j_error']}")
                 st.rerun()
             except Exception as exc:
                 with _backend_holder["lock"]:
@@ -562,8 +576,9 @@ with st.sidebar:
             st.rerun()
 
         st.caption(
-            "Disconnecting clears in-memory clients and chat history. "
-            "Persisted database records remain stored."
+            "Disconnecting releases in-memory/GPU model objects and clears chat history. "
+            "Downloaded Hugging Face weights in the persistent Drive cache are NOT deleted; "
+            "the next connection reuses those files. Chroma and Neo4j records remain stored."
         )
 
 

@@ -358,17 +358,18 @@ class VectorStoreRetriever:
     def add_documents(self, documents: list[Document]) -> None:
         if documents:
             self.vectorstore.add_documents(documents)
-            self.refresh_sparse_index()
+            self.refresh_sparse_index(force=True)
 
-    def refresh_sparse_index(self) -> None:
-        """Load/build the sparse index using a persistent, validated corpus cache.
+    def refresh_sparse_index(self, *, force: bool = False) -> None:
+        """Load/build BM25 from active Chroma records.
 
-        Chroma lives on Google Drive in Colab. Calling ``collection.get`` for
-        every chunk on each app connection causes a slow FUSE round-trip over
-        the entire corpus. Cache the active chunk text/metadata beside the
-        Chroma database; invalidate it when collection identity or record
-        count changes. All application write paths call this method after
-        changing Chroma, so their cache is refreshed as part of the write.
+        The persistent cache is a startup optimization, not a reliable change
+        detector: replacing one chunk with one chunk can leave Chroma's record
+        count unchanged while the chunk text and active revision have changed.
+        Every application mutation therefore calls this method with
+        ``force=True`` so the sparse corpus is reread from Chroma and the
+        persistent snapshot is overwritten. The cache format was also bumped
+        to invalidate snapshots written by the old count-only scheme.
         """
         started = time.perf_counter()
         try:
@@ -376,10 +377,14 @@ class VectorStoreRetriever:
             collection_id = str(getattr(collection, "id", ""))
             collection_count = int(collection.count())
             cache_path = self.persist_directory / f".{self.collection_name}.bm25_documents.json"
-            docs = self._load_bm25_documents_cache(
-                cache_path, collection_id, collection_count
-            )
-            cache_status = "hit" if docs is not None else "miss"
+            docs = None
+            if force:
+                cache_status = "forced_rebuild"
+            else:
+                docs = self._load_bm25_documents_cache(
+                    cache_path, collection_id, collection_count
+                )
+                cache_status = "hit" if docs is not None else "miss"
             if docs is None:
                 docs = self._read_active_documents()
                 self._save_bm25_documents_cache(
@@ -411,7 +416,7 @@ class VectorStoreRetriever:
             with cache_path.open("r", encoding="utf-8") as handle:
                 payload = json.load(handle)
             if (
-                payload.get("format_version") != 1
+                payload.get("format_version") != 2
                 or payload.get("collection_id") != collection_id
                 or int(payload.get("collection_count", -1)) != collection_count
                 or not isinstance(payload.get("documents"), list)
@@ -435,7 +440,7 @@ class VectorStoreRetriever:
         documents: list[Document],
     ) -> None:
         payload = {
-            "format_version": 1,
+            "format_version": 2,
             "collection_id": collection_id,
             "collection_count": collection_count,
             "documents": [
