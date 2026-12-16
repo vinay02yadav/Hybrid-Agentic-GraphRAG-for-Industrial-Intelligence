@@ -14,7 +14,7 @@ from langchain_community.vectorstores import Chroma
 from langchain_core.documents import Document
 
 from bge_reranker import LocalBGEReranker
-from telemetry import record_timing
+from telemetry import log_latency, record_timing
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +49,7 @@ class HybridRerankingRetriever:
     def __init__(
         self, dense_retriever, sparse_retriever, reranker: LocalBGEReranker | None,
         top_k: int, rrf_k: int = 60, candidate_k: int = 50,
+        dense_fetch_multiplier: int = 2,
     ):
         self.dense_retriever = dense_retriever
         self.sparse_retriever = sparse_retriever
@@ -56,6 +57,7 @@ class HybridRerankingRetriever:
         self.top_k = max(1, int(top_k))
         self.rrf_k = max(1, int(rrf_k))
         self.candidate_k = max(1, int(candidate_k))
+        self.dense_fetch_multiplier = max(1, int(dense_fetch_multiplier))
 
     def _rrf(
         self,
@@ -109,7 +111,8 @@ class HybridRerankingRetriever:
         search_kwargs = dict(getattr(base_retriever, "search_kwargs", {}) or {})
         search_kwargs["k"] = candidate_k
         search_kwargs["fetch_k"] = max(
-            candidate_k * 2, int(search_kwargs.get("fetch_k", 0) or 0)
+            candidate_k * self.dense_fetch_multiplier,
+            int(search_kwargs.get("fetch_k", 0) or 0),
         )
         expanded_retriever = base_retriever.vectorstore.as_retriever(
             search_type=getattr(base_retriever, "search_type", "mmr"),
@@ -122,21 +125,28 @@ class HybridRerankingRetriever:
         if self.sparse_retriever is None:
             return []
         sparse_retriever = self.sparse_retriever
-        if candidate_k > self.candidate_k:
+        if candidate_k > self.bm25_k:
             if hasattr(sparse_retriever, "model_copy"):
                 sparse_retriever = sparse_retriever.model_copy(update={"k": candidate_k})
             elif hasattr(sparse_retriever, "copy"):
                 sparse_retriever = sparse_retriever.copy(update={"k": candidate_k})
         return sparse_retriever.invoke(query)
 
+    @log_latency
     def retrieve(
         self,
         query: str,
         query_analysis: dict | None = None,
         candidate_k: int | None = None,
+        defer_reranking: bool = False,
     ) -> dict[str, Any]:
         errors: list[dict[str, str]] = []
         candidate_limit = max(self.candidate_k, int(candidate_k or self.candidate_k))
+        sparse_limit = (
+            self.bm25_k
+            if candidate_k is None
+            else max(self.bm25_k, int(candidate_k))
+        )
         dense_started = time.perf_counter()
         try:
             dense_docs = self._retrieve_dense(query, candidate_limit)
@@ -148,7 +158,7 @@ class HybridRerankingRetriever:
 
         sparse_started = time.perf_counter()
         try:
-            sparse_docs = self._retrieve_sparse(query, candidate_limit)
+            sparse_docs = self._retrieve_sparse(query, sparse_limit)
         except Exception as exc:
             logger.exception("BM25 retrieval failed")
             sparse_docs = []
@@ -167,43 +177,50 @@ class HybridRerankingRetriever:
                 "errors": errors,
             }
 
-        try:
-            scores = self.reranker.score(query, [doc.page_content for doc in candidates]) if self.reranker else None
-            if scores is None:
-                raise RuntimeError("local reranker is not configured")
-            ranked = sorted(zip(scores, candidates), key=lambda pair: (-pair[0], candidate_identity(pair[1])))
-            reranked_candidates = []
-            for rank, (score, original) in enumerate(ranked, start=1):
-                document = Document(page_content=original.page_content, metadata=dict(original.metadata or {}))
-                document.metadata.update({
-                    "rerank_score": float(score), "rerank_rank": rank,
-                    "retrieval_stage": "local_bge_cross_encoder",
-                })
-                reranked_candidates.append(document)
-            reranked = reranked_candidates[:self.top_k]
-            status = "ready"
-        except Exception as exc:
-            if self.reranker and self.reranker.device == "cuda":
-                # GPU is mandatory: preserve raw-stage diagnostics but do not
-                # silently return unreranked or CPU-ranked results.
-                status = f"failed: required CUDA reranking failed: {exc}"
-                logger.exception("Required CUDA reranking failed")
-                errors.append({"stage": "bge_reranker_cuda", "error": str(exc)})
-                reranked = []
+        if defer_reranking:
+            # WorkflowManager merges every plan's RRF candidates, then performs
+            # one global original-question and independent-facet rerank.
+            reranked_candidates = candidates
+            reranked = candidates[:self.top_k]
+            status = "deferred_to_global_reranker"
+        else:
+            try:
+                scores = self.reranker.score(query, [doc.page_content for doc in candidates]) if self.reranker else None
+                if scores is None:
+                    raise RuntimeError("local reranker is not configured")
+                ranked = sorted(zip(scores, candidates), key=lambda pair: (-pair[0], candidate_identity(pair[1])))
                 reranked_candidates = []
-            else:
-                status = f"unavailable: {exc}"
-                logger.warning("Local reranking unavailable; returning RRF order: %s", exc)
-                reranked = []
-                for rank, original in enumerate(candidates[:self.top_k], start=1):
+                for rank, (score, original) in enumerate(ranked, start=1):
                     document = Document(page_content=original.page_content, metadata=dict(original.metadata or {}))
                     document.metadata.update({
-                        "rerank_rank": rank,
-                        "reranking_status": status,
-                        "retrieval_stage": "rrf_fallback_unreranked",
+                        "rerank_score": float(score), "rerank_rank": rank,
+                        "retrieval_stage": "local_bge_cross_encoder",
                     })
-                    reranked.append(document)
-                reranked_candidates = list(reranked)
+                    reranked_candidates.append(document)
+                reranked = reranked_candidates[:self.top_k]
+                status = "ready"
+            except Exception as exc:
+                if self.reranker and self.reranker.device == "cuda":
+                    # GPU is mandatory: preserve raw-stage diagnostics but do not
+                    # silently return unreranked or CPU-ranked results.
+                    status = f"failed: required CUDA reranking failed: {exc}"
+                    logger.exception("Required CUDA reranking failed")
+                    errors.append({"stage": "bge_reranker_cuda", "error": str(exc)})
+                    reranked = []
+                    reranked_candidates = []
+                else:
+                    status = f"unavailable: {exc}"
+                    logger.warning("Local reranking unavailable; returning RRF order: %s", exc)
+                    reranked = []
+                    for rank, original in enumerate(candidates[:self.top_k], start=1):
+                        document = Document(page_content=original.page_content, metadata=dict(original.metadata or {}))
+                        document.metadata.update({
+                            "rerank_rank": rank,
+                            "reranking_status": status,
+                            "retrieval_stage": "rrf_fallback_unreranked",
+                        })
+                        reranked.append(document)
+                    reranked_candidates = list(reranked)
 
         return {
             "dense_docs": dense_docs,
@@ -247,6 +264,7 @@ class VectorStoreRetriever:
         reranker_device: str = "auto",
         reranker_max_length: int = 1024,
         reranker_batch_size: int = 16,
+        candidate_fetch_multiplier: int = 2,
     ):
         if getattr(embedding_model, "model_name", None) != "BAAI/bge-m3":
             raise ValueError("Vector retrieval requires the shared BAAI/bge-m3 embedding service")
@@ -255,7 +273,13 @@ class VectorStoreRetriever:
         self.rerank_top_k = max(1, int(rerank_top_k))
         self.candidate_k = max(self.rerank_top_k, int(candidate_k or fetch_k))
         self.rrf_k = int(rrf_k)
-        self.bm25_k = max(self.candidate_k, int(bm25_k))
+        self.bm25_k = max(1, int(bm25_k))
+        self.fetch_k = int(fetch_k)
+        self.candidate_fetch_multiplier = int(candidate_fetch_multiplier)
+        if self.fetch_k < self.candidate_k:
+            raise ValueError("fetch_k must be at least candidate_k")
+        if self.candidate_fetch_multiplier < 1:
+            raise ValueError("candidate_fetch_multiplier must be positive")
         self.embedding = embedding_model
         self.persist_directory = self._resolve_persist_directory(persist_directory)
         self.persist_directory.mkdir(parents=True, exist_ok=True)
@@ -267,7 +291,6 @@ class VectorStoreRetriever:
         )
         if self.documents:
             self.vectorstore.add_documents(self.documents)
-        self.fetch_k = self.candidate_k
         self.bm25_retriever = None
         self.hybrid_retriever = None
         # Set during refresh_sparse_index(); health checks must not fetch every
@@ -340,7 +363,7 @@ class VectorStoreRetriever:
                 search_type="mmr",
                 search_kwargs={
                     "k": self.candidate_k,
-                    "fetch_k": self.candidate_k * 2,
+                    "fetch_k": self.fetch_k,
                     "lambda_mult": 0.5,
                     "filter": {"is_active": True},
                 },
@@ -352,6 +375,7 @@ class VectorStoreRetriever:
                 top_k=self.rerank_top_k,
                 rrf_k=self.rrf_k,
                 candidate_k=self.candidate_k,
+                dense_fetch_multiplier=self.candidate_fetch_multiplier,
             )
         return self.hybrid_retriever
 

@@ -1,3 +1,9 @@
+
+/tests/
+/MANIFEST.txt
+/PATCH_MANIFEST.json
+/REVIEW_NOTES.md
+
 # ==================================================
 # PYTHON
 # ==================================================
@@ -10,6 +16,7 @@ __pycache__/
 .venv/
 venv/
 env/
+ENV/
 
 # Python packaging
 build/
@@ -23,6 +30,7 @@ dist/
 .idea/
 .DS_Store
 Thumbs.db
+desktop.ini
 
 # ==================================================
 # SECRETS - NEVER UPLOAD
@@ -33,6 +41,8 @@ Thumbs.db
 
 *.pem
 *.key
+*.p12
+*.pfx
 
 # Streamlit secrets
 .streamlit/secrets.toml
@@ -50,6 +60,8 @@ token.json
 *.log.*
 *.tmp
 *.bak
+*.swp
+*.swo
 
 # ==================================================
 # CACHE
@@ -98,4 +110,4 @@ industrial_intelligence_platform/
 # OPTIONAL LARGE DOCUMENTS
 # ==================================================
 lect-qed.pdf
-n.pdf
+n.pdf/images/

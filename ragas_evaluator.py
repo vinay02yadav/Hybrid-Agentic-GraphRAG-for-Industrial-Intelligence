@@ -12,26 +12,34 @@ from typing import Any
 
 from ragas.embeddings.base import BaseRagasEmbedding
 from ragas.llms.base import InstructorBaseRagasLLM
-from telemetry import record_timing
+from telemetry import record_timing, trace_context
 
 logger = logging.getLogger(__name__)
+RAGAS_EVALUATOR_PATCH_VERSION = "2026.12.08.5"
+RAGAS_METRIC_ORDER = ("faithfulness", "answer_coverage", "context_relevance")
 
 
 class _ObservedRagasLLM(InstructorBaseRagasLLM):
-    """Observe judge calls and retry one transient 5xx at the request boundary.
+    """Observe judge calls and retry configured transient 5xx request failures.
 
     This deliberately does NOT retry a complete RAGAS metric. A failed request
-    is retried once only for HTTP 500/502/503/504; 429, timeouts, parse errors,
+    is retried only for HTTP 500/502/503/504; 429, timeouts, parse errors,
     and all other failures are surfaced to the metric as unavailable.
     """
 
-    def __init__(self, delegate, retry_delay_seconds: float = 0.25):
+    def __init__(
+        self,
+        delegate,
+        retry_attempts: int = 1,
+        retry_delay_seconds: float = 0.25,
+    ):
         self._delegate = delegate
         self.calls = 0
         self.retries = 0
         self.errors: list[Exception] = []
         self.recovered_errors: list[Exception] = []
-        self.retry_delay_seconds = max(0.0, min(float(retry_delay_seconds), 1.0))
+        self.retry_attempts = max(0, int(retry_attempts))
+        self.retry_delay_seconds = max(0.0, float(retry_delay_seconds))
 
     @staticmethod
     def _is_transient_server_error(exc: Exception) -> bool:
@@ -40,42 +48,34 @@ class _ObservedRagasLLM(InstructorBaseRagasLLM):
         return RagasEvaluator._http_status(exc) in {500, 502, 503, 504}
 
     def generate(self, prompt: str, response_model):
-        self.calls += 1
-        try:
-            return self._delegate.generate(prompt, response_model)
-        except Exception as exc:
-            if not self._is_transient_server_error(exc):
-                self.errors.append(exc)
-                raise
-            self.recovered_errors.append(exc)
-            self.retries += 1
-            if self.retry_delay_seconds:
-                time.sleep(self.retry_delay_seconds)
+        for attempt in range(self.retry_attempts + 1):
             self.calls += 1
             try:
                 return self._delegate.generate(prompt, response_model)
-            except Exception as retry_exc:
-                self.errors.append(retry_exc)
-                raise
+            except Exception as exc:
+                if not self._is_transient_server_error(exc) or attempt >= self.retry_attempts:
+                    self.errors.append(exc)
+                    raise
+                self.recovered_errors.append(exc)
+                self.retries += 1
+                if self.retry_delay_seconds:
+                    time.sleep(self.retry_delay_seconds)
+        raise RuntimeError("RAGAS judge request retry loop ended unexpectedly")
 
     async def agenerate(self, prompt: str, response_model):
-        self.calls += 1
-        try:
-            return await self._delegate.agenerate(prompt, response_model)
-        except Exception as exc:
-            if not self._is_transient_server_error(exc):
-                self.errors.append(exc)
-                raise
-            self.recovered_errors.append(exc)
-            self.retries += 1
-            if self.retry_delay_seconds:
-                await asyncio.sleep(self.retry_delay_seconds)
+        for attempt in range(self.retry_attempts + 1):
             self.calls += 1
             try:
                 return await self._delegate.agenerate(prompt, response_model)
-            except Exception as retry_exc:
-                self.errors.append(retry_exc)
-                raise
+            except Exception as exc:
+                if not self._is_transient_server_error(exc) or attempt >= self.retry_attempts:
+                    self.errors.append(exc)
+                    raise
+                self.recovered_errors.append(exc)
+                self.retries += 1
+                if self.retry_delay_seconds:
+                    await asyncio.sleep(self.retry_delay_seconds)
+        raise RuntimeError("RAGAS judge request retry loop ended unexpectedly")
 
 
 class _BGEEmbeddingAdapter(BaseRagasEmbedding):
@@ -120,8 +120,12 @@ class RagasEvaluator:
         request_timeout_seconds: float | None = None,
         metric_timeout_seconds: float | None = None,
         total_timeout_seconds: float | None = None,
+        provider_retry_attempts: int = 1,
+        provider_retry_delay_seconds: float = 0.25,
     ):
         self.unavailable_reason = ""
+        self.provider_retry_attempts = max(0, int(provider_retry_attempts))
+        self.provider_retry_delay_seconds = max(0.0, float(provider_retry_delay_seconds))
         # `llm` remains accepted for old call sites, but evaluation is
         # intentionally independent from the Groq answer-generation client.
         self.model_name = str(
@@ -172,13 +176,13 @@ class RagasEvaluator:
                 return min(max(parsed, lower), upper)
 
             self.request_timeout_seconds = bounded(
-                request_timeout_seconds, "RAGAS_REQUEST_TIMEOUT_SECONDS", 5.0, 1.0, 30.0
+                request_timeout_seconds, "RAGAS_REQUEST_TIMEOUT_SECONDS", 15.0, 1.0, 30.0
             )
             self.metric_timeout_seconds = bounded(
-                metric_timeout_seconds, "RAGAS_METRIC_TIMEOUT_SECONDS", 10.0, 2.0, 60.0
+                metric_timeout_seconds, "RAGAS_METRIC_TIMEOUT_SECONDS", 30.0, 2.0, 60.0
             )
             self.total_timeout_seconds = bounded(
-                total_timeout_seconds, "RAGAS_TOTAL_TIMEOUT_SECONDS", 24.0, 3.0, 120.0
+                total_timeout_seconds, "RAGAS_TOTAL_TIMEOUT_SECONDS", 110.0, 3.0, 120.0
             )
         except Exception as exc:
             self.unavailable_reason = self._redact(str(exc))
@@ -187,20 +191,44 @@ class RagasEvaluator:
             self._metric_types = None
             self.embeddings = None
             self.max_output_tokens = 1024
-            self.request_timeout_seconds = 5.0
-            self.metric_timeout_seconds = 10.0
-            self.total_timeout_seconds = 24.0
+            self.request_timeout_seconds = 15.0
+            self.metric_timeout_seconds = 30.0
+            self.total_timeout_seconds = 110.0
         self._evaluation_lock = threading.Lock()
 
     @property
     def available(self) -> bool:
         return self._metric_types is not None
 
-    def evaluate(self, question: str, answer: str, documents: list[Any]) -> dict[str, Any]:
+    def evaluate(
+        self,
+        question: str,
+        answer: str,
+        documents: list[Any],
+        metric_names: list[str] | None = None,
+        query_id: str | None = None,
+        evaluation_job_id: str | None = None,
+        attempt: int = 1,
+    ) -> dict[str, Any]:
+        requested = set(RAGAS_METRIC_ORDER if metric_names is None else map(str, metric_names))
+        requested_metrics = [name for name in RAGAS_METRIC_ORDER if name in requested]
+        if not requested_metrics:
+            return {
+                "status": "unavailable",
+                "reason": "No valid RAGAS metric was selected.",
+                "requested_metrics": [],
+                "evaluated_metrics": [],
+                "metrics_not_run": [],
+                "not_requested_metrics": list(RAGAS_METRIC_ORDER),
+            }
         if not self.available:
             return {
                 "status": "unavailable",
                 "reason": self.unavailable_reason or "RAGAS dependencies unavailable",
+                "requested_metrics": requested_metrics,
+                "evaluated_metrics": [],
+                "metrics_not_run": requested_metrics,
+                "not_requested_metrics": [name for name in RAGAS_METRIC_ORDER if name not in requested_metrics],
             }
 
         contexts = [
@@ -211,36 +239,54 @@ class RagasEvaluator:
             return {
                 "status": "unavailable",
                 "reason": "RAGAS needs a non-empty question, answer, and retrieved context",
+                "requested_metrics": requested_metrics,
+                "evaluated_metrics": [],
+                "metrics_not_run": requested_metrics,
+                "not_requested_metrics": [name for name in RAGAS_METRIC_ORDER if name not in requested_metrics],
             }
 
         # Keep each scorer's failure isolated: one truncated/provider-failed
         # response must not discard scores successfully returned by other metrics.
-        with self._evaluation_lock:
-            try:
-                return asyncio.run(self._evaluate_async(question, answer, contexts))
-            except Exception as exc:
-                logger.exception(
-                    "RAGAS evaluation orchestration failed (%s): %s",
-                    type(exc).__name__,
-                    self._redact(str(exc))[:1200],
-                )
-                detail = self._safe_error(exc)
-                names = ["faithfulness", "answer_coverage", "context_relevance"]
-                return {
-                    "status": "error",
-                    "reason": "RAGAS evaluation failed before all metric results were available.",
-                    "metric_errors": names,
-                    "metric_error_details": {name: detail for name in names},
-                }
+        with trace_context(
+            query_id=query_id or "",
+            evaluation_job_id=evaluation_job_id or "",
+            attempt=attempt,
+            phase="ragas_evaluation",
+        ):
+            with self._evaluation_lock:
+                try:
+                    return asyncio.run(
+                        self._evaluate_async(question, answer, contexts, requested_metrics)
+                    )
+                except Exception as exc:
+                    logger.exception(
+                        "RAGAS evaluation orchestration failed (%s): %s",
+                        type(exc).__name__,
+                        self._redact(str(exc))[:1200],
+                    )
+                    detail = self._safe_error(exc)
+                    return {
+                        "status": "error",
+                        "reason": "RAGAS evaluation failed before all selected metric results were available.",
+                        "metric_errors": requested_metrics,
+                        "metric_error_details": {name: detail for name in requested_metrics},
+                        "requested_metrics": requested_metrics,
+                        "evaluated_metrics": [],
+                        "metrics_not_run": list(requested_metrics),
+                        "not_requested_metrics": [name for name in RAGAS_METRIC_ORDER if name not in requested_metrics],
+                    }
 
     async def _evaluate_async(
-        self, question: str, answer: str, contexts: list[str]
+        self, question: str, answer: str, contexts: list[str], metric_names: list[str]
     ) -> dict[str, Any]:
-        """Run genuine RAGAS metrics within strict budgets on the background worker.
+        """Run selected RAGAS metrics within strict budgets on the background worker.
 
-        Metrics remain sequential to avoid increasing Gemini load. SDK-level
-        retries and whole-metric retries are disabled; a failed metric is N/A.
-        The interactive answer is already returned before this coroutine starts.
+        Metrics remain sequential to avoid increasing Gemini load. Normal mode
+        explicitly selects Faithfulness, Answer Coverage, and Context Relevance;
+        Fast mode explicitly selects Context Relevance only. SDK-level retries
+        and whole-metric retries are disabled; a failed metric is N/A, but it
+        does not stop later selected metrics from being attempted. The interactive
+        answer is returned before this coroutine starts.
         """
         from openai import AsyncOpenAI
 
@@ -260,6 +306,7 @@ class RagasEvaluator:
         errors: dict[str, str] = {}
         warnings: dict[str, str] = {}
         metric_diagnostics: dict[str, dict[str, Any]] = {}
+        attempted_metrics: list[str] = []
         evaluation_started = time.perf_counter()
         deadline = time.monotonic() + self.total_timeout_seconds
 
@@ -281,18 +328,33 @@ class RagasEvaluator:
                 return {
                     "status": "error",
                     "reason": "RAGAS could not initialize its structured-output judge client.",
-                    "metric_errors": list(outputs),
-                    "metric_error_details": {name: detail for name in outputs},
+                    "requested_metrics": list(metric_names),
+                    "metric_errors": metric_names,
+                    "metric_error_details": {name: detail for name in metric_names},
+                    "evaluated_metrics": [],
+                    "metrics_not_run": list(metric_names),
+                    "not_requested_metrics": [name for name in RAGAS_METRIC_ORDER if name not in metric_names],
                 }
 
             for name, metric_type in self._metric_types.items():
+                if name not in metric_names:
+                    continue
                 metric_started = time.perf_counter()
-                observed_judge = _ObservedRagasLLM(judge)
+                observed_judge = _ObservedRagasLLM(
+                    judge,
+                    retry_attempts=int(getattr(self, "provider_retry_attempts", 1)),
+                    retry_delay_seconds=float(
+                        getattr(self, "provider_retry_delay_seconds", 0.25)
+                    ),
+                )
                 metric_status = "failed"
                 metric_exception: Exception | None = None
-                output_token_limit = self._metric_output_limit(name)
-                self._set_judge_output_limit(judge, output_token_limit)
+                output_token_limit = 0
                 try:
+                    # A per-metric configuration/adapter failure must be handled
+                    # like a metric failure, not abort the entire evaluation job.
+                    output_token_limit = self._metric_output_limit(name)
+                    self._set_judge_output_limit(judge, output_token_limit)
                     remaining_total = deadline - time.monotonic()
                     if remaining_total <= 0:
                         errors[name] = (
@@ -311,6 +373,7 @@ class RagasEvaluator:
                         kwargs["retrieved_contexts"] = contexts
 
                     call_timeout = min(self.metric_timeout_seconds, remaining_total)
+                    attempted_metrics.append(name)
                     try:
                         result = await asyncio.wait_for(
                             metric.ascore(**kwargs), timeout=call_timeout
@@ -386,6 +449,8 @@ class RagasEvaluator:
                         "transient_retries": int(observed_judge.retries),
                         "recovered_http_statuses": recovered_statuses,
                         "duration_seconds": round(metric_elapsed, 3),
+                        "error_type": type(observed_error).__name__ if observed_error else "",
+                        "http_status": self._http_status(observed_error) if observed_error else None,
                         "error": errors.get(name, ""),
                     }
                     record_timing(
@@ -409,10 +474,17 @@ class RagasEvaluator:
                 logger.debug("RAGAS judge client close failed", exc_info=True)
 
         total_duration = time.perf_counter() - evaluation_started
-        missing = [name for name, score in outputs.items() if score is None]
-        if len(missing) == len(outputs):
+        missing = [name for name in metric_names if outputs[name] is None]
+        # Keep the two concepts separate: metrics_not_run are metrics selected
+        # for this mode but not actually attempted; not_requested_metrics belong
+        # to the other mode and were intentionally excluded by contract.
+        not_run = [name for name in metric_names if name not in attempted_metrics]
+        not_requested = [name for name in RAGAS_METRIC_ORDER if name not in metric_names]
+        if len(missing) == len(metric_names):
             return {
                 "status": "error",
+                "requested_metrics": list(metric_names),
+                "not_requested_metrics": not_requested,
                 "reason": (
                     f"RAGAS could not complete a metric within the {self.total_timeout_seconds:.0f}-second evaluation budget; "
                     "no scores were reported."
@@ -421,67 +493,73 @@ class RagasEvaluator:
                 "metric_error_details": errors,
                 "metric_diagnostics": metric_diagnostics,
                 "evaluation_duration_seconds": round(total_duration, 3),
+                "evaluated_metrics": attempted_metrics,
+                "metrics_not_run": not_run,
             }
         if missing:
             return {
                 "status": "partial",
-                "reason": "Some RAGAS metrics did not produce a valid score; unavailable scores are shown as N/A.",
+                "requested_metrics": list(metric_names),
+                "not_requested_metrics": not_requested,
+                "reason": "Some selected RAGAS metrics did not produce a valid score; unavailable scores are shown as N/A.",
                 "metric_errors": missing,
                 "metric_error_details": errors,
                 "metric_warnings": warnings,
                 "metric_diagnostics": metric_diagnostics,
                 "evaluation_duration_seconds": round(total_duration, 3),
+                "evaluated_metrics": attempted_metrics,
+                "metrics_not_run": not_run,
                 **outputs,
             }
         return {
             "status": "ok",
+            "requested_metrics": list(metric_names),
+            "not_requested_metrics": not_requested,
             "reason": (
-                "All RAGAS metrics returned valid scores. One or more transient judge errors were recovered."
-                if warnings else "All RAGAS metrics returned valid scores."
+                "All selected RAGAS metrics returned valid scores. One or more transient judge errors were recovered."
+                if warnings else "All selected RAGAS metrics returned valid scores."
             ),
             "metric_errors": [],
             "metric_error_details": {},
             "metric_warnings": warnings,
             "metric_diagnostics": metric_diagnostics,
             "evaluation_duration_seconds": round(total_duration, 3),
+            "evaluated_metrics": attempted_metrics,
+            "metrics_not_run": not_run,
             **outputs,
         }
 
     def _make_metric(self, name: str, metric_type, judge):
         if name == "answer_coverage":
-            # RAGAS rubric score is ordinal (1..5), not a percentage. Criteria
-            # explicitly reward covering each requested part and penalize
-            # unsupported or unrelated claims. Faithfulness remains the
-            # separate claim-grounding metric.
+            # RAGAS rubric score is ordinal (1..5), not a percentage. This
+            # rubric measures requested-part coverage; Faithfulness separately
+            # measures whether factual claims are supported.
             rubrics = {
                 "score1_description": (
-                    "Does not answer the user input, misses nearly all requested parts, "
-                    "or gives a materially unsupported answer."
+                    "Gives no substantive answer or merely repeats the request."
                 ),
                 "score2_description": (
-                    "Answers only a small part of the user input; misses multiple explicit "
-                    "requirements or includes substantial irrelevant content."
+                    "Answers a small part and leaves several explicit requests unanswered."
                 ),
                 "score3_description": (
-                    "Answers the main intent but omits at least one important explicit part, "
-                    "or is too indirect to verify coverage easily."
+                    "Addresses the main request but misses an important part, comparison, "
+                    "qualification, or uncertainty."
                 ),
                 "score4_description": (
-                    "Directly answers all explicit parts of the user input with relevant "
-                    "details; only minor omissions or extra details remain."
+                    "Directly answers all major requests; only a minor requested detail is missing."
                 ),
                 "score5_description": (
-                    "Directly and clearly answers every explicit part of the user input, "
-                    "keeps each detail relevant to the question, and makes no unsupported "
-                    "or unnecessary claims."
+                    "Substantively answers every explicit request and constraint. Repeated headings, "
+                    "keyword overlap, source lists, or relevant quotes without explaining what they "
+                    "establish do not count as coverage. A quote counts when it directly answers "
+                    "the request. Do not score factual support; Faithfulness does that."
                 ),
             }
             return metric_type(llm=judge, rubrics=rubrics, with_reference=False)
         if name == "context_relevance":
-            # RAGAS 0.4.3 uses two independent judge prompts. max_retries=1
-            # permits one retry when a judge response cannot be parsed into
-            # the required 0/1/2 rating; it does not remove either judge call.
-            return metric_type(llm=judge, max_retries=1)
+            # RAGAS 0.4.3 ContextRelevance does not accept max_retries in its
+            # constructor. It performs its two relevance-judge calls internally.
+            return metric_type(llm=judge)
         return metric_type(llm=judge)
 
     def _metric_output_limit(self, name: str) -> int:

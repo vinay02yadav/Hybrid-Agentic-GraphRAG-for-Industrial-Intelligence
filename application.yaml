@@ -12,62 +12,104 @@ models:
   reranker_device: cuda
   reranker_max_length: 384
   reranker_batch_size: 8
-  chat: openai/gpt-oss-20b
+  entity_extraction: urchade/gliner_medium-v2.1
+  # Separate clients and budgets; both may point at the same Groq deployment.
+  answer: openai/gpt-oss-20b
+  evidence_review: openai/gpt-oss-20b
 
 retrieval:
-  # Dense + BM25 each return at most 12 candidates before RRF and BGE reranking.
-  fetch_k: 12
-  candidate_k: 12
-  per_plan_candidate_k: 5
-  top_k: 4
+  # One original hybrid query plus bounded queries from model-written requirements.
+  # All results enter one globally deduplicated pool and one reranker pass.
+  # Keep the currently used MMR fetch depth explicit: candidate_k * 2.
+  fetch_k: 48
+  candidate_fetch_multiplier: 2
+  candidate_k: 24
+  per_plan_candidate_k: 12
+  top_k: 8
   rrf_k: 60
-  bm25_k: 12
-
-  # Three grouped vector searches: event+investigation, procurement, follow-up.
-  # The graph branch runs once per question, not once per facet.
-  max_query_plans: 3
+  bm25_k: 10
+  aspect_queries_enabled: true
+  aspect_query_max: 8
 
   # Smaller, still multi-hop graph search.
   graph_seed_entities: 2
   graph_max_seed_terms: 10
   graph_max_semantic_seed_attempts: 2
-  graph_paths: 5
+  graph_paths: 3
   graph_max_hops: 2
   graph_path_fetch_multiplier: 2
   graph_supporting_chunks: 3
   graph_supporting_fetch_multiplier: 2
 
-  # Only used by the corrective retrieval pass after a measured low score.
-  supplemental_candidate_k: 16
-  supplemental_per_facet_limit: 4
-  supplemental_graph_chunks: 5
+  # Shared limits for explicit-anchor and metric-driven corrective retrieval.
+  supplemental_candidate_k: 12
+  supplemental_global_unique_limit: 8
+  # Keep part of the shared supplemental budget available for targeted anchor retrieval.
+  answer_review_supplemental_reserve: 4
 
-  context_relevance_keep_fraction: 0.5
-  faithfulness_keep_fraction: 0.75
+  # Coverage corrections retain prior evidence and add globally bounded targeted candidates.
+  coverage_keep_fraction: 0.75
 
 generation:
-  # The answer stays concise by prompt, with room for complete multi-hop facts.
-  max_output_tokens: 640
-  max_context_chunks: 5
-  prompt_max_chars_per_chunk: 1400
+  # Default for the UI's per-question Fast mode toggle; the UI can override it.
+  answer_mode: extractive_fast
+  # Full source-grounded JSON with passage quotes often exceeds 900 tokens.
+  # A larger first-call ceiling avoids a second answer-model round trip.
+  max_output_tokens: 2048
+  model_max_retries: 2
+  max_context_chunks: 8
+  max_context_tokens: 2400
+  prompt_max_chars_per_chunk: 1500
   debug_documents_per_stage: 8
+  evidence_fallback_max_sources: 6
+  evidence_fallback_max_chars_per_source: 700
+  fast_mode_max_excerpts: 6
+  # Optional model-based semantic reviewer, independent of deterministic validation.
+  evidence_review_all_claims: false
+
+  # Enable/disable deterministic source-level claim validation.
+  grounding_validation_enabled: false
+
+  # Retry only when enabled validation rejects an answer.
+  answer_validation_retry_enabled: true
+  answer_validation_retry_max_attempts: 1
+  # Malformed or truncated JSON can be retried independently of grounding validation.
+  answer_format_retry_max_attempts: 1
+  
+  answer_retry_max_output_tokens: 2048
+  # These limits apply only when the optional semantic claim reviewer is enabled.
+  evidence_review_max_output_tokens: 1024
+  evidence_review_retry_max_output_tokens: 1024
+  evidence_review_batch_size: 8
+  evidence_review_retry_attempts: 1
 
 relationship_extraction:
   max_output_tokens: 1024
+  max_retries: 2
+  request_timeout_seconds: 30
+  retry_attempts: 1
+  retry_delay_seconds: 0.25
 
 ingestion:
+  chunk_size: 1000
+  chunk_overlap: 200
+  url_timeout_seconds: 30
   file_workers: 4
   url_workers: 6
   relationship_workers: 3
   neo4j_write_batch_size: 250
 
 evaluation:
+  # Evaluations run after the answer returns, on a separate worker.
+  # Normal: attempt Faithfulness, Answer Coverage, and Context Relevance for complete
+  # and partial verified answers. One metric failure must not stop later metrics.
+  # Fast: attempt Context Relevance only; never run answer-quality metrics.
+  # Each metric is attempted independently; one failure cannot cancel later ones.
+  # 30s per metric and 110s total bound three sequential Normal-mode attempts.
   enabled: true
-  # Evaluation runs in a worker thread after the answer is returned.
-  background: true
-  request_timeout_seconds: 5
-  metric_timeout_seconds: 10
-  total_timeout_seconds: 24
+  request_timeout_seconds: 15
+  metric_timeout_seconds: 30
+  total_timeout_seconds: 110
   provider: gemini_openai_compatible
   model: gemini-3.5-flash-lite
   base_url: https://generativelanguage.googleapis.com/v1beta/openai/
@@ -76,7 +118,20 @@ evaluation:
   answer_coverage_retry_threshold: 4.5
   context_relevance_retry_threshold: 0.60
   max_supervisor_retries: 1
+  worker_count: 1
+  provider_retry_attempts: 1
+  provider_retry_delay_seconds: 0.25
   # Faithfulness claim/verdict JSON should fit comfortably for the bounded answer size.
   max_output_tokens: 1024
+
+query_understanding:
+  # Keep disabled until a local model passes semantic planner tests. The cached
+  # 0.5B Qwen checkpoint emits incomplete, semantically incorrect plans on CPU.
+  enabled: false
+  provider: transformers_local
+  model: Qwen/Qwen2.5-0.5B-Instruct
+  device: auto
+  max_new_tokens: 700
+  max_generation_seconds: 90
 
 prompts_file: prompts.yaml

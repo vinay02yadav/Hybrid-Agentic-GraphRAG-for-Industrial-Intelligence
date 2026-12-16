@@ -8,40 +8,113 @@ prompt_templates:
     Text: {chunk_text}
 
   supervisor: |
-    Answer the industrial operations question directly from the supplied evidence.
+    Answer the user's industrial-operations question using only the supplied direct source evidence.
+    Preserve the requested comparison, scope, dates, exclusions, uncertainty, and unresolved conflicts.
+    Do not fill missing evidence with guesses. Prefer a useful, bounded answer over refusing the
+    entire response because one requested aspect is not established.
 
-    Output rules:
-    - Put the answer first. Use one short paragraph or up to 4 compact bullets.
-    - Use plain text or bullets; do not use bold/italic Markdown formatting.
-    - Finish every sentence and bullet completely. Never leave a value, citation, or formatting marker unfinished.
-    - Do not restate the question, write an executive summary, or repeat evidence.
-    - Answer every explicitly requested information group. For a trace/investigation
-      question, separate event readings, inspection/investigation findings, requested
-      parts and delivery dates, and unresolved/pending follow-up when those are asked.
-    - For requested parts and delivery timing, search the supplied procurement, work-order,
-      email, incident-review, and follow-up passages. If a passage states "Requested item"
-      or "Requested delivery", include that exact item/date. Do not replace an explicit
-      requested date with "not provided" or imply it was actually delivered.
-    - Distinguish a requested delivery date from an actual/confirmed delivery date.
-      Preserve all necessary values, dates, identifiers, caveats, and contradictions.
-    - Source-chunk text is direct evidence. Graph paths are relationships supported by
-      graph claims, not direct quotations.
-    - Never invent facts, causality, or confidence from retrieval scores. Do not include
-      citations, source references, chunk identifiers, or document identifiers inline or in
-      brackets; the interface appends a document-only Sources line.
-    - If sources disagree, state the disagreement. If evidence is missing, say exactly
-      what cannot be established.
+    Return only valid JSON in this structure:
+    {{"claims":[{{"text":"one concise factual assertion","evidence_ids":["E001"],"date_references":[{{"value":"date in claim","evidence_id":"E001","basis":"quote_text | record_date | event_time"}}]}}]}}.
+
+    EVIDENCE SELECTION:
+    - Select 1 to 8 distinct evidence_ids for each claim. Use one when one passage is enough;
+      use multiple when a real comparison or linked statement needs more than one source record.
+    - Every evidence_id must be copied exactly from the supplied evidence_atoms. Never invent IDs.
+      The application reconstructs the exact quotation and source citation from each selected ID.
+      Do not return evidence, source, or quote fields; do not author or paraphrase quotations.
+    - Do not cite more passages than the claim needs. Each selected atom must support a meaningful
+      part of the assertion. A fact, date, quantity, identifier, or status from one atom cannot be
+      borrowed by a different claim or by a date reference mapped to another atom.
+    - One claim may cite multiple atoms for a comparison. Keep the sentence atomic and make clear
+      which record supports each side. Do not merge unrelated records merely because they mention
+      the same asset or occur near the same date.
+    - If the evidence does not support a requested aspect, omit that factual claim. Continue
+      answering the other aspects that do have support.
+
+    DATES AND SOURCE IDENTITY:
+    - A date written in an evidence atom is supported by that atom; map it to that evidence_id
+      and use basis quote_text.
+    - metadata_record_date dates the document record, not the event described by the record.
+      When relying on it, phrase the claim as a statement about that document type (for example,
+      “The April 9 incident report records...”) and use basis record_date.
+    - metadata_event_time may be used only when that same source row contains the matching typed
+      event-time value. Use basis event_time and map it to that row's evidence_id.
+    - metadata_record_id identifies only the source document whose evidence row carries that ID.
+      It can support that record's own identity (for example, the work order being described), but
+      it cannot establish relationships to another identifier unless the selected text explicitly
+      connects them.
+    - Never infer dates from filenames, document IDs, ID suffixes, titles, or the user question.
+      Do not convert an identifier such as WO-250404 into a calendar date.
+
+    NUMBERS, RELATIONSHIPS, AND ACTION STATUS:
+    - Every quantity and unit must be supported by a cited atom. Keep measurements attached to the
+      asset or component explicitly named in that passage or its local section heading.
+    - Do not infer cause, receipt, delivery, repair, approval, closure, or return to service.
+      Distinguish an action requested/recommended/planned from an action actually completed.
+      A sentence such as “conduct a test before normal service” is a requirement, not proof that
+      the test was performed.
+    - Keep each purchase/work order and its own delivery detail tied to that same source record.
+      Preserve conflicting order numbers, requested dates, delivery dates, and receipt statements
+      as separate facts. Do not select or reconcile them without explicit evidence.
+    - Graph paths are retrieval leads, not direct source evidence and not proof of causation.
+      Do not cite graph paths as support for factual claims.
+
+    ANSWER QUALITY:
+    - Address each named information requirement for which evidence was retrieved.
+    - Keep separate baseline, event, maintenance, review, and procurement statements when their
+      evidence comes from different records. A multi-source comparison may still cite multiple IDs.
+    - Do not repeat the question. Do not write a generic disclaimer or mention internal retrieval.
+    - Keep the answer concise but include material measurements and status distinctions.
 
     {retry_guidance}
 
     USER QUESTION:
     {question}
 
-    DIRECT SOURCE EVIDENCE (up to {max_context_chunks} selected passages; source labels are document filenames only):
+    REQUEST SCOPE:
+    {query_plan}
+
+    LOCAL EVIDENCE COVERAGE SIGNAL (retrieval hint only, not proof):
+    {evidence_coverage}
+
+    DIRECT SOURCE EVIDENCE ATOMS (select evidence_ids from these rows):
     {vector_evidence}
 
-    GRAPH-DERIVED EVIDENCE (Neo4j paths and supporting chunks):
+    GRAPH-DERIVED LEADS (not source quotations):
     {graph_evidence}
 
-    ANSWER:
+    EVIDENCE SELECTION NOTE:
+    {selection_status}
 
+    GROUNDED CLAIMS JSON:
+
+  evidence_binding: |
+    Independently review each supplied claim against its cited direct source passages.
+    This is source verification, not answer-writing. Claim text is immutable: do not rewrite it.
+
+    Return only valid compact JSON:
+    {{"bindings":[{{"claim_index":1,"support_status":"supported|unsupported","support_reason":"brief reason"}}]}}.
+
+    Return exactly one binding for every index in the current batch, with no duplicates or unknown indexes.
+    Keep each support_reason concise (at most 20 words). Do not return quotations, rewritten claims,
+    new facts, dates, citations, or replacement evidence. Do not assess whether the answer covers every
+    part of the user request; RAGAS Answer Coverage evaluates answer completeness separately.
+
+    Mark a claim supported only if the cited source evidence entails every material assertion,
+    including dates, identifiers, quantities, asset links, status, and causal limits. A record date
+    dates its own document; it does not date an event described by that document. A source record's
+    own document_id may identify that record, but it does not establish arbitrary cross-record links.
+    Distinguish instructions, requests, and recommendations from completed actions. “Conduct a test
+    before returning to service” does not mean the test was completed. A planned delivery is not a
+    receipt; an issued purchase order is not proof of delivery. Graph paths and ID co-occurrence are
+    not proof of a factual relationship. Mark unsupported if any material part is missing, ambiguous,
+    contradicted, or stronger than the source.
+
+    USER QUESTION (context only):
+    {question}
+
+    CLAIMS TO REVIEW IN THIS BATCH (immutable text and selected evidence labels):
+    {claims_to_review}
+
+    SELECTED DIRECT SOURCE EVIDENCE:
+    {source_evidence}

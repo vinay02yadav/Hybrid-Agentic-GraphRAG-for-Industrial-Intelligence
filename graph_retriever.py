@@ -1,16 +1,17 @@
-"""Intent-aware, provenance-filtered graph and vector retrieval."""
+"""Query-plan-aware, provenance-filtered graph and vector retrieval."""
 from __future__ import annotations
 
 import logging
 import os
 import re
+import unicodedata
 from typing import Any
 from telemetry import log_latency
 
 try:
-    from graph_schema import ALL_RELATION_TYPES, INTENT_ROUTING_MAP, RELATION_WEIGHTS
+    from graph_schema import ALL_RELATION_TYPES, RELATION_TYPES
 except ImportError:
-    from .graph_schema import ALL_RELATION_TYPES, INTENT_ROUTING_MAP, RELATION_WEIGHTS
+    from .graph_schema import ALL_RELATION_TYPES, RELATION_TYPES
 
 logger = logging.getLogger(__name__)
 
@@ -100,7 +101,6 @@ class GraphRetriever:
         if not question:
             return self._empty_result()
         analysis = self._validate_analysis(query_analysis or {})
-        intent = analysis["intent"]
         raw_entities = (analysis["entities"] or self._make_search_terms(question))[:self.max_seed_terms]
         seeds = self._robust_seed_search(raw_entities, analysis.get("entity_types"))
         if not seeds:
@@ -115,14 +115,14 @@ class GraphRetriever:
                     "message": "No matching Neo4j entity was found for the query's exact identifiers or permitted semantic terms.",
                 },
             }
-        rels = sorted(INTENT_ROUTING_MAP[intent])
-        paths = self._traverse_directional_paths([e["entity_key"] for e in seeds], rels, intent, analysis)
+        rels = analysis["required_relationships"] or sorted(RELATION_TYPES)
+        paths = self._traverse_directional_paths([e["entity_key"] for e in seeds], rels, analysis)
         graph_chunks = self._find_supporting_chunks(
             [e["entity_key"] for e in seeds], paths, analysis, limit=chunk_limit
         )
         if not paths:
             outcome = "no_qualifying_active_paths"
-            message = "Seed entities matched, but no active path matched the intent, relationship, and date filters."
+            message = "Seed entities matched, but no active path matched the plan's relationship and temporal constraints."
         elif not graph_chunks:
             outcome = "paths_without_supporting_chunks"
             message = "Active paths matched, but no active source chunks were linked as supporting evidence."
@@ -136,7 +136,7 @@ class GraphRetriever:
             "diagnostics": {
                 "seed_status": "matched",
                 "outcome": outcome,
-                "intent": intent,
+                "query_plan_requirements": len(analysis.get("requirements", [])),
                 "allowed_relationships": rels,
                 "vector_index_status": self.vector_index_status,
                 "message": message,
@@ -145,118 +145,181 @@ class GraphRetriever:
 
     @staticmethod
     def _validate_analysis(value: dict) -> dict:
-        known_intents = set(INTENT_ROUTING_MAP)
-        intent = value.get("intent", "General")
-        if isinstance(intent, list):
-            intent = intent[0] if intent else "General"
-        if intent not in known_intents:
-            intent = "General"
-        entities = value.get("entities", [])
+        plan = value.get("query_plan") or value.get("structured_plan") or {}
+        entities = value.get("entities", plan.get("entities", []))
         if isinstance(entities, str):
             entities = [entities]
-        entities = [str(e).strip() for e in entities if str(e).strip()][:20]
+        entities = [
+            str(e.get("resolved_entity_id") or e.get("original_mention") or "").strip()
+            if isinstance(e, dict) else str(e).strip()
+            for e in entities
+        ]
+        entities = [e for e in entities if e]
+        for event in plan.get("event_references", []):
+            if not isinstance(event, dict):
+                continue
+            entities.append(str(event.get("event_description", "")).strip())
+            entities.extend(str(name).strip() for name in event.get("associated_entities", []))
+        for requirement in plan.get("information_requirements", []):
+            if isinstance(requirement, dict):
+                entities.extend(str(name).strip() for name in requirement.get("associated_entities", []))
+                entities.extend(str(name).strip() for name in requirement.get("associated_events", []))
+        entities = list(dict.fromkeys(entity for entity in entities if entity))
         filters = value.get("filters", {})
         if not isinstance(filters, dict):
             filters = {}
         types = value.get("entity_types", [])
         if isinstance(types, str):
             types = [types]
-        required = value.get("required_relationships", [])
-        if isinstance(required, str):
-            required = [required]
-        time_constraints=value.get("time_constraints", {})
-        if not isinstance(time_constraints,dict): time_constraints={}
-        return {"intent": intent, "entities": entities, "filters": filters,
-                "time_constraints": time_constraints,
-                "entity_types": [str(x).upper() for x in types],
-                "required_relationships": [str(x).upper() for x in required if str(x).upper() in ALL_RELATION_TYPES]}
+        requirements = plan.get("information_requirements", [])
+        required = list(value.get("required_relationships", []))
+        for requirement in requirements:
+            if isinstance(requirement, dict):
+                required.extend(requirement.get("relevant_relationships", []))
+        temporal = plan.get("temporal_constraints", [])
+        time_constraints = value.get("time_constraints", {})
+        if not isinstance(time_constraints, dict):
+            time_constraints = {}
+        date_windows = [
+            {"start": item.get("normalized_start"), "end": item.get("normalized_end"),
+             "role": item.get("temporal_role"), "event": item.get("associated_event")}
+            for item in temporal if isinstance(item, dict)
+            and (item.get("normalized_start") or item.get("normalized_end"))
+        ]
+        if not date_windows and (time_constraints.get("since") or time_constraints.get("start")
+                                 or time_constraints.get("until") or time_constraints.get("end")):
+            date_windows.append({
+                "start": time_constraints.get("since") or time_constraints.get("start"),
+                "end": time_constraints.get("until") or time_constraints.get("end"),
+                "role": "query range", "event": None,
+            })
+        return {
+            "query_plan": plan,
+            "entities": entities,
+            "filters": filters,
+            "time_constraints": time_constraints,
+            "date_windows": date_windows,
+            "entity_types": [str(x).upper() for x in types],
+            "required_relationships": sorted({str(x).upper() for x in required
+                                               if str(x).upper() in ALL_RELATION_TYPES}),
+            "requirements": requirements,
+        }
 
     def _robust_seed_search(self, raw_entities: list[str], entity_types: list[str] | None = None) -> list[dict]:
-        result, seen = [], set()
-        semantic_attempts = 0
+        if not raw_entities:
+            return []
+        result: list[dict] = []
+        seen: set[str] = set()
+        normalized = [self._normalize(raw) for raw in raw_entities]
         with self.driver.session(database=self.database) as session:
+            # Resolve all explicit IDs/aliases in one database round trip and
+            # preserve the question's identifier order. Numeric IDs never use
+            # approximate semantic matching.
+            exact_rows = session.run("""
+                UNWIND range(0, size($terms) - 1) AS term_rank
+                WITH term_rank, $terms[term_rank] AS raw, $normalized[term_rank] AS norm
+                MATCH (e:Entity)
+                WHERE e.normalized_name = norm
+                   OR norm IN coalesce(e.aliases, [])
+                   OR (raw CONTAINS '-' AND toUpper(e.name) = toUpper(raw))
+                RETURN term_rank, e.entity_key AS key, e.name AS name,
+                    e.base_type AS type, e.specific_type AS specific
+                ORDER BY term_rank ASC LIMIT 40
+            """, terms=raw_entities, normalized=normalized).data()
+            for item in exact_rows:
+                if item["key"] in seen or (entity_types and item.get("type") not in entity_types):
+                    continue
+                result.append({
+                    "entity_key": item["key"], "name": item["name"],
+                    "type": item.get("specific") or item.get("type"),
+                })
+                seen.add(item["key"])
+                if len(result) >= self.max_seed_entities:
+                    return result
+
+            # If there is room, use the graph's vector index only for descriptive
+            # terms without digits. Each accepted vector result still needs the
+            # existing very high similarity threshold.
+            semantic_attempts = 0
             for raw in raw_entities:
-                norm = self._normalize(raw)
-                row = session.run("""MATCH (e:Entity) WHERE e.normalized_name=$norm OR $norm IN coalesce(e.aliases,[])
-                    RETURN e.entity_key AS key,e.name AS name,e.base_type AS type,e.specific_type AS specific LIMIT 10""", norm=norm).data()
-                # Canonical industrial identifiers are exact only; avoid semantic digit bleed.
-                if not row and re.search(r"\d", raw):
-                    row = session.run("MATCH (e:Entity) WHERE toUpper(e.name)=$raw RETURN e.entity_key AS key,e.name AS name,e.base_type AS type,e.specific_type AS specific LIMIT 10", raw=raw.upper()).data()
-                if (
-                    not row
-                    and not re.search(r"\d", raw)
-                    and self.embedding_engine
-                    and semantic_attempts < self.max_semantic_seed_attempts
-                ):
-                    semantic_attempts += 1
-                    query = self.embedding_engine.embed_query(raw)
-                    try:
-                        row = session.run("""CALL db.index.vector.queryNodes('entity_embedding_m3_idx',20,$embedding)
-                            YIELD node,score
-                            WHERE ($types IS NULL OR node.base_type IN $types)
-                            RETURN node.entity_key AS key,node.name AS name,node.base_type AS type,
-                                node.specific_type AS specific,score ORDER BY score DESC LIMIT 1""",
-                            embedding=query, types=entity_types or None).data()
-                        row = [item for item in row if float(item.get("score", 0.0)) >= .97]
-                    except Exception as exc:
-                        logger.debug("Indexed BGE-M3 entity lookup unavailable: %s", exc)
-                        row = []
-                for item in row:
-                    if item["key"] not in seen and (not entity_types or item.get("type") in entity_types):
-                        result.append({"entity_key":item["key"],"name":item["name"],"type":item.get("specific") or item.get("type")})
-                        seen.add(item["key"])
-                if len(result)>=self.max_seed_entities:
+                if re.search(r"\d", raw) or not self.embedding_engine:
+                    continue
+                if semantic_attempts >= self.max_semantic_seed_attempts:
                     break
+                semantic_attempts += 1
+                query = self.embedding_engine.embed_query(raw)
+                try:
+                    rows = session.run("""CALL db.index.vector.queryNodes('entity_embedding_m3_idx',20,$embedding)
+                        YIELD node,score
+                        WHERE ($types IS NULL OR node.base_type IN $types)
+                        RETURN node.entity_key AS key,node.name AS name,node.base_type AS type,
+                            node.specific_type AS specific,score ORDER BY score DESC LIMIT 1""",
+                        embedding=query, types=entity_types or None).data()
+                    rows = [item for item in rows if float(item.get("score", 0.0)) >= .97]
+                except Exception as exc:
+                    logger.debug("Indexed BGE-M3 entity lookup unavailable: %s", exc)
+                    rows = []
+                for item in rows:
+                    if item["key"] in seen:
+                        continue
+                    result.append({
+                        "entity_key": item["key"], "name": item["name"],
+                        "type": item.get("specific") or item.get("type"),
+                    })
+                    seen.add(item["key"])
+                    if len(result) >= self.max_seed_entities:
+                        return result
         return result[:self.max_seed_entities]
 
-    def _traverse_directional_paths(self, seed_keys: list[str], allowed_relations: list[str], intent: str, analysis: dict | None = None) -> list[dict]:
+    def _traverse_directional_paths(self, seed_keys: list[str], allowed_relations: list[str], analysis: dict | None = None) -> list[dict]:
         rels=sorted(set(allowed_relations).intersection(ALL_RELATION_TYPES))
         if not rels:
             return []
-        # Compile the intent whitelist into the variable-length pattern so disallowed
-        # relationship types are never expanded as candidate paths.
+        # Compile the plan's schema-valid relationship needs into the path
+        # pattern so unrelated relationship types are not expanded.
         rel_pattern="|".join(re.escape(x) for x in rels)
         depth=self.max_hops
         analysis=analysis or {}
         required=analysis.get("required_relationships",[])
         time_constraints=analysis.get("time_constraints",{})
-        since=time_constraints.get("since") or time_constraints.get("start")
-        until=time_constraints.get("until") or time_constraints.get("end")
-        if intent == "SupplyChain":
-            pattern=f"(seed)<-[rels:{rel_pattern}*1..{depth}]-(target:Entity)"
-        elif intent == "Maintenance":
-            pattern=f"(seed)<-[rels:{rel_pattern}*1..{depth}]-(target:Entity)"
-        elif intent == "RootCause":
-            pattern=f"(seed)<-[rels:{rel_pattern}*1..{depth}]-(target:Entity)"
-        else:
-            pattern=f"(seed)-[rels:{rel_pattern}*1..{depth}]-(target:Entity)"
         query=f"""
         MATCH (seed:Entity) WHERE seed.entity_key IN $seed_keys
-        MATCH path={pattern}
-        WHERE all(r IN rels WHERE coalesce(r.is_active,false)=true)
-          AND all(r IN rels WHERE EXISTS {{ MATCH (cl:Claim {{status:'active'}}) WHERE cl.claim_id=r.claim_id }})
-          AND all(req IN $required WHERE req IN [r IN rels | type(r)])
-          AND all(r IN rels WHERE EXISTS {{ MATCH (cl:Claim {{status:'active'}}) WHERE cl.claim_id=r.claim_id
-              AND ($since IS NULL OR coalesce(toString(cl.event_time),toString(cl.occurred_at),'') >= $since)
-                AND ($until IS NULL OR coalesce(toString(cl.event_time),toString(cl.occurred_at),'') <= $until) }})
-          AND size(nodes(path))=size(apoc.coll.toSet([n IN nodes(path) | n.entity_key]))
-        WITH path,nodes(path) AS ns,relationships(path) AS rs,
-             reduce(score=0.0,r IN rels | score + coalesce($weights[type(r)],0.5) + coalesce(r.confidence,0.5)) AS edge_score
-        WITH ns,rs,edge_score - 1.25*size(rs) AS score
-        ORDER BY score DESC LIMIT $limit
+        CALL {{
+            WITH seed
+            MATCH path=(seed)<-[incoming:{rel_pattern}*1..{depth}]-(target:Entity)
+            RETURN path
+            UNION
+            WITH seed
+            MATCH path=(seed)-[outgoing:{rel_pattern}*1..{depth}]->(target:Entity)
+            RETURN path
+        }}
+        WITH path,nodes(path) AS ns,relationships(path) AS rs
+        WITH path,ns,rs,
+             [req IN $required WHERE req IN [r IN rs | type(r)]] AS matched_required
+        WHERE all(r IN rs WHERE coalesce(r.is_active,false)=true)
+          AND all(r IN rs WHERE EXISTS {{ MATCH (cl:Claim {{status:'active'}}) WHERE cl.claim_id=r.claim_id }})
+          AND ($required = [] OR any(req IN $required WHERE req IN [r IN rs | type(r)]))
+          AND all(r IN rs WHERE EXISTS {{ MATCH (cl:Claim {{status:'active'}}) WHERE cl.claim_id=r.claim_id
+              AND ($date_windows = [] OR any(window IN $date_windows WHERE
+                  (window.start IS NULL OR coalesce(toString(cl.event_time),toString(cl.occurred_at),'') >= window.start)
+                  AND (window.end IS NULL OR coalesce(toString(cl.event_time),toString(cl.occurred_at),'') <= window.end))) }})
+        WITH ns,rs,matched_required,reduce(inferred_count=0,r IN rs | inferred_count +
+                 CASE WHEN coalesce(r.inferred,false) THEN 1 ELSE 0 END) AS inferred_count
+        WITH ns,rs,matched_required,inferred_count,size(rs) AS hop_count
+        ORDER BY size(matched_required) DESC, inferred_count ASC, hop_count ASC
+        LIMIT $limit
         RETURN [n IN ns | coalesce(n.name,n.entity_key)] AS node_names,
                [n IN ns | coalesce(n.specific_type,n.base_type,'OTHER')] AS node_types,
                [r IN rs | type(r)] AS rel_types,
                [r IN rs | coalesce(r.inferred,false)] AS inferred_flags,
                [r IN rs | coalesce(r.claim_id,'')] AS claim_ids,
-               [r IN rs | coalesce(r.confidence,0.0)] AS confidences, score
+               inferred_count, hop_count, size(matched_required) AS required_relationship_matches
         """
-        # apoc is not guaranteed. Remove cycle expression and enforce unique nodes in Python.
-        query=query.replace("AND size(nodes(path))=size(apoc.coll.toSet([n IN nodes(path) | n.entity_key]))", "")
+        # Enforce unique nodes in Python so Neo4j APOC is not required.
         with self.driver.session(database=self.database) as session:
             path_fetch_limit = self.max_paths * self.path_fetch_multiplier
-            rows=session.run(query,seed_keys=seed_keys,weights=RELATION_WEIGHTS,limit=path_fetch_limit,
-                required=required,since=str(since) if since else None,until=str(until) if until else None).data()
+            rows=session.run(query,seed_keys=seed_keys,limit=path_fetch_limit,
+                required=required,date_windows=analysis.get("date_windows", [])).data()
         out=[]; seen=set()
         for r in rows:
             signature=(tuple(r["node_names"]),tuple(r["rel_types"]))
@@ -264,7 +327,9 @@ class GraphRetriever:
                 continue
             seen.add(signature)
             out.append({"node_names":r["node_names"],"node_types":r["node_types"],"rel_types":r["rel_types"],
-                "inferred_flags":r["inferred_flags"],"claim_ids":r["claim_ids"],"confidence":r["confidences"],"score":float(r["score"])})
+                "inferred_flags":r["inferred_flags"],"claim_ids":r["claim_ids"],
+                "inferred_edge_count":int(r["inferred_count"]),"hop_count":int(r["hop_count"]),
+                "required_relationship_matches":int(r.get("required_relationship_matches", 0))})
             if len(out)>=self.max_paths: break
         return out
 
@@ -288,12 +353,15 @@ class GraphRetriever:
                   AND ($document_id IS NULL OR c.document_id=$document_id)
                 RETURN DISTINCT c.chunk_id AS chunk_id,c.chunk_version_id AS chunk_version_id,c.document_id AS document_id,
                     c.text AS text,c.source AS source,c.filename AS filename,c.page_number AS page_number,c.section_path AS section_path,
+                    c.document_type AS document_type,c.record_date AS record_date,c.event_time AS event_time,
                     d.current_revision AS active_revision,mentions,claim_matches ORDER BY mentions DESC,claim_matches DESC LIMIT $limit""",
                 seeds=seed_keys,claim_ids=claim_ids,
                 limit=limit * self.supporting_chunk_fetch_multiplier,
                 source=analysis.get("filters",{}).get("source"),document_id=analysis.get("filters",{}).get("document_id")).data()
         return [{"chunk_id":r["chunk_id"],"chunk_version_id":r["chunk_version_id"],"document_id":r["document_id"],
                  "source":r["source"],"filename":r["filename"],"page_number":r["page_number"],"section_path":r["section_path"],
+                 "document_type":r.get("document_type"),"record_date":r.get("record_date"),
+                 "event_time":r.get("event_time"),
                  "text":r["text"],"active_revision":r["active_revision"],"graph_score":float(r["mentions"]+r["claim_matches"]),"retrieval_sources":["graph"]} for r in rows]
 
     def _vector_search(self, question: str, analysis: dict) -> list[dict]:
@@ -328,7 +396,11 @@ class GraphRetriever:
                 rows.append({"chunk_id":metadata.get("chunk_id"),"chunk_version_id":r["chunk_version_id"],
                 "document_id":metadata.get("document_id"),"source":metadata.get("source"),
                 "filename":metadata.get("filename"),"page_number":metadata.get("page_number"),
-                "section_path":metadata.get("section_path"),"text":r["text"],
+                "section_path":metadata.get("section_path"),
+                "document_type":metadata.get("document_type"),
+                "record_date":metadata.get("record_date"),
+                "event_time":metadata.get("event_time") or metadata.get("occurred_at"),
+                "text":r["text"],
                 "active_revision":active[r["chunk_version_id"]],"vector_distance":r.get("distance"),"retrieval_sources":["vector"]})
             return rows
         except Exception:
@@ -345,19 +417,41 @@ class GraphRetriever:
                 value=fused.setdefault(key,{**row,"retrieval_sources":[],"rrf_score":0.0})
                 value["rrf_score"]+=1/(60+rank)
                 if source not in value["retrieval_sources"]: value["retrieval_sources"].append(source)
-                for field in ("text","source","filename","page_number","section_path","document_id","active_revision","chunk_id"):
+                for field in ("text","source","filename","page_number","section_path","document_id","active_revision","chunk_id","document_type","record_date","event_time"):
                     if not value.get(field) and row.get(field): value[field]=row[field]
         return sorted(fused.values(),key=lambda x:x["rrf_score"],reverse=True)[:self.max_supporting_chunks]
 
     @staticmethod
     def _normalize(value: str) -> str:
-        return re.sub(r"[^a-z0-9]+","",value.casefold())
+        normalized = unicodedata.normalize("NFKC", str(value or ""))
+        normalized = re.sub(r"[\u2010-\u2015\u2212\ufe58\ufe63\uff0d]", "-", normalized)
+        return re.sub(r"[^a-z0-9]+", "", normalized.casefold())
 
     @staticmethod
     def _make_search_terms(question: str) -> list[str]:
-        tokens=re.sub(r"[^a-z0-9\s-]"," ",question.lower()).split()
-        terms=[" ".join(tokens[i:i+w]) for w in (4,3,2) for i in range(max(0,len(tokens)-w+1))]
-        return list(dict.fromkeys(terms+tokens[:20]))
+        """Prefer literal structured identifiers before generic question n-grams.
+
+        Long natural-language queries otherwise generate many overlapping seed
+        fragments from a long natural-language question. Exact structured identifiers
+        are better graph anchors and must not be displaced by those fragments.
+        The pattern is structural and does not enumerate asset/PO/WO prefixes.
+        """
+        normalized = unicodedata.normalize("NFKC", str(question or ""))
+        normalized = re.sub(
+            r"[\u2010-\u2015\u2212\ufe58\ufe63\uff0d]", "-", normalized
+        )
+        identifiers = re.findall(
+            r"(?<![A-Za-z0-9])(?=[A-Za-z0-9_./-]*\d)"
+            r"[A-Za-z][A-Za-z0-9]*(?:[-_/][A-Za-z0-9]+)+(?![A-Za-z0-9])",
+            normalized, flags=re.IGNORECASE,
+        )
+        tokens = re.sub(r"[^a-z0-9\s-]", " ", normalized.casefold()).split()
+        terms = [
+            " ".join(tokens[i:i+w])
+            for w in (4, 3, 2)
+            for i in range(max(0, len(tokens) - w + 1))
+        ]
+        return list(dict.fromkeys(identifiers + terms + tokens[:20]))
 
     @staticmethod
     def _empty_result() -> dict:

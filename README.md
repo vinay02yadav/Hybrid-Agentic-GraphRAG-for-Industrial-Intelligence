@@ -1,254 +1,34 @@
-# Hybrid Agentic GraphRAG for Industrial Intelligence
+# PlantOps runtime update 2026.12.14.4 — 2026-12-14
 
-An AI-powered Industrial Knowledge Intelligence Platform that combines **Knowledge Graphs**, **Hybrid GraphRAG**, **Agentic Retrieval**, and **Explainable AI** to enable intelligent querying across heterogeneous industrial documents.
+This update makes grounding validation and query understanding request-scoped UI settings, removes rule-based question decomposition, and consolidates runtime values in the validated `application.yaml` configuration.
 
-The platform transforms fragmented operational knowledge into a unified semantic representation, allowing engineers to perform root cause analysis, maintenance intelligence, equipment lookup, and cross-document reasoning through a conversational interface.
+## Runtime behavior
 
----
+- **Deterministic Grounding Validation** is an independent per-query toggle. The default is `generation.grounding_validation_enabled`; answer evidence-ID materialization and source labeling continue when validation is off. Fast mode returns selected source text and reports claim validation as not applicable.
+- **Model-based Query Understanding** is an independent per-query toggle. The default is `query_understanding.enabled`. When off, PlantOps searches the unchanged original question. When on, a validated model `QueryPlan` supplies its own `specific_question_to_answer` retrieval queries and associated scope. If planning fails, PlantOps searches the original question only.
+- Model-written requirement queries share one globally bounded candidate pool and one final reranking/selection pass. Semantic requirement coverage is only assessed when the model planner is active. It can request one bounded supplemental retrieval before answer generation.
+- The optional semantic claim reviewer remains separately configured through `generation.evidence_review_all_claims`; it does not enable or disable deterministic source validation.
 
-## Demo
+## Configuration
 
-**Project Demonstration Video**
+`application.yaml` is the runtime source of truth for model IDs, devices, retrieval limits, token budgets, retries, ingestion bounds, query planning, grounding defaults, and evaluation budgets. `YamlConfigReader` validates the complete config at load time, and the UI uses the same validator. Missing or invalid required settings fail with a named configuration error instead of silently falling back to application defaults.
 
-**Google Drive:**  
-https://drive.google.com/file/d/1BqXSkinRgvaMuTrnqJUKvaL5q8ZCK8a8/view?usp=sharing
+The local query planner is configured as `Qwen/Qwen2.5-0.5B-Instruct` and disabled by default until it passes semantic plan validation. Its checkpoint is configured in YAML rather than embedded as a provider default.
 
----
+## Deploying to Colab
 
-## Features
+Update the active Python modules and `application.yaml` together, then restart the Colab runtime before launching Streamlit. The sidebar displays the effective next-query value and YAML default for both toggles. The existing launch notebook remains `PlantOps_Getting_Started_Final.ipynb`.
 
-- Hybrid GraphRAG architecture
-- Neo4j Knowledge Graph integration
-- ChromaDB Vector Database
-- Agentic multi-stage retrieval pipeline
-- Hybrid graph + semantic retrieval
-- Explainable retrieval using RAGAS evaluation
-- Ontology-aware graph construction
-- Intelligent graph traversal
-- Industrial document ingestion
-- Streamlit-based interactive UI
+Prompt-template YAML is loaded with a dedicated reader, separate from strict application.yaml validation. The UI uses a polished glass treatment with clearer typography and a calmer operations workspace. The launcher makes one tokenless Quick Tunnel request and allows up to 60 seconds for public health checks. If access is still unverified, it reports the tunnel process state, rechecks the local Streamlit origin, distinguishes runtime DNS failures from HTTP 502 responses, and prints the Cloudflared log tail. Use that tail to see whether the connector can reach the origin.
 
----
+## Local verification
 
-## System Architecture
+Run from this directory:
 
-The system consists of the following major modules:
-
-<p align="center">
-  <img src="images/overall.png" alt="System Architecture" />
-</p>
-
-```text
-Industrial Documents
-        │
-        ▼
-Document Loader
-        │
-        ▼
-Entity & Relation Extraction
-        │
-        ▼
-Knowledge Graph Builder (Neo4j)
-        │
-        ├──────────────┐
-        ▼              ▼
-Graph Retrieval   Vector Retrieval (ChromaDB)
-        │              │
-        └──────┬───────┘
-               ▼
-   Agentic Retrieval Workflow
-               ▼
-         LLM Generation
-               ▼
-     Explainability (RAGAS)
+```powershell
+python -m unittest discover -s tests -p 'test_*.py'
+python tests/verify_normal_mode_contract.py
+python -m compileall -q .
 ```
 
----
-
-## Tech Stack
-
-| Category | Technology |
-|-----------|------------|
-| Language | Python |
-| Knowledge Graph | Neo4j |
-| Vector Database | ChromaDB |
-| Framework | LangChain |
-| Workflow | LangGraph |
-| Embeddings | Sentence Transformers |
-| UI | Streamlit |
-| Evaluation | RAGAS |
-| LLM | Gemini |
-| Entity Extraction | GLiNER + Rules + Regex |
-| Retrieval | Hybrid Graph + Semantic Retrieval |
-
----
-
-## Repository Structure
-
-```text
-Hybrid-Agentic-GraphRAG-for-Industrial-Intelligence/
-│
-├── agent.py
-├── application.yaml
-├── document_loader.py
-├── embeddings.py
-├── fabricate_daily_operations.py
-├── graph_builder.py
-├── graph_retriever.py
-├── prompts.yaml
-├── rag_app.py
-├── ragas_evaluator.py
-├── telemetry.py
-├── ui.py
-├── vectorstore_retriever.py
-├── workflow.py
-├── yaml_reader.py
-├── requirements.txt
-│
-├── images/
-│   ├── overall.png
-│   ├── graph_builder.png
-│   ├── graph_retriever.png
-│   ├── workflow.png
-│   └── ...
-│
-└── Hybrid_Multi_Agentic_RAG.pdf
-```
-
----
-
-## Prerequisites
-
-Before running the project, ensure the following are installed.
-
-- Python 3.11+
-- Neo4j Desktop or Neo4j Server
-- Git
-- Streamlit
-
----
-
-## Neo4j Setup
-
-1. Install Neo4j Desktop
-
-https://neo4j.com/download/
-
-2. Create a new Local DBMS.
-
-3. Start the database.
-
-4. Note the following information:
-
-```text
-URI
-Username
-Password
-```
-
-Example:
-
-```text
-URI=bolt://localhost:7687
-
-Username=neo4j
-
-Password=your_password
-```
-
-Update these credentials wherever your project reads the Neo4j connection.
-
----
-
-## Installation
-
-Clone the repository.
-
-```bash
-git clone https://github.com/vinay02yadav/Hybrid-Agentic-GraphRAG-for-Industrial-Intelligence.git
-
-cd Hybrid-Agentic-GraphRAG-for-Industrial-Intelligence
-```
-
-Create a virtual environment.
-
-**Windows**
-
-```bash
-python -m venv venv
-
-venv\Scripts\activate
-```
-
-**Linux / macOS**
-
-```bash
-python3 -m venv venv
-
-source venv/bin/activate
-```
-
-Install dependencies.
-
-```bash
-pip install -r requirements.txt
-```
-
----
-
-## Configure Gemini API
-
-Create a `.env` file (or configure your project as required) with your Gemini API key.
-
-Example:
-
-```text
-GEMINI_API_KEY=YOUR_API_KEY
-```
-
----
-
-## Running the Project
-
-Launch the Streamlit application.
-
-```bash
-streamlit run ui.py
-```
-
-After startup, Streamlit will provide a local URL such as:
-
-```text
-http://localhost:8501
-```
-
-Open it in your browser.
-
----
-
-## Future Improvements
-
-- Incremental graph updates
-- Real-time industrial event ingestion
-- Multi-modal document understanding
-- Temporal knowledge graphs
-- Multi-user deployment
-- Containerized deployment using Docker
-
----
-
-## License
-
-This project is released under the MIT License.
-
----
-
-## Citation
-
-If you use this project in your research, please cite this repository.
-
----
-
-## Author
-
-**Vinay Yadav**
+The regression suite covers request overrides, planner-off/no-construction behavior, original-question fallback, model-authored retrieval text, reviewer/validator independence, config validation, evidence materialization, and the shared supplemental retrieval budget. No live GPU, hosted-model, Chroma, Neo4j, Colab, or Streamlit session is exercised by these local checks.

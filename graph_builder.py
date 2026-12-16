@@ -47,7 +47,7 @@ def _norm(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", value.casefold())
 
 
-def load_gliner_model(embedding_engine, model_id: str = "urchade/gliner_medium-v2.1"):
+def load_gliner_model(embedding_engine, model_id: str):
     """Download/load GLiNER and its transformer backbone before ingestion.
 
     The Hugging Face cache location is configured by rag_app before this module
@@ -144,7 +144,11 @@ class GraphBuilder:
                  gliner_model=None, relation_chain=None, extractor=None,
                  initialize_models: bool = True, write_batch_size: int = 250,
                  relationship_workers: int = 3, relation_model: str | None = None,
-                 prompts_file: str = "prompts.yaml"):
+                 prompts_file: str = "prompts.yaml", relation_max_output_tokens: int = 1024,
+                 relation_max_retries: int = 2, relation_timeout_seconds: int = 30,
+                 relation_retry_attempts: int = 1,
+                 relation_retry_delay_seconds: float = 0.25,
+                 entity_extraction_model_id: str | None = None):
         self.embedding_engine = embedding_engine
         self.vector_adapter = vector_adapter
         if embedding_engine is not None and getattr(embedding_engine, "model_name", None) != "BAAI/bge-m3":
@@ -155,6 +159,14 @@ class GraphBuilder:
         self.write_batch_size = max(1, int(write_batch_size))
         self.relationship_workers = max(1, int(relationship_workers))
         self.relation_model = relation_model
+        self.relation_max_output_tokens = max(256, int(relation_max_output_tokens))
+        self.relation_max_retries = max(0, int(relation_max_retries))
+        self.relation_timeout_seconds = max(1, int(relation_timeout_seconds))
+        self.relation_retry_attempts = max(0, int(relation_retry_attempts))
+        self.relation_retry_delay_seconds = max(0.0, float(relation_retry_delay_seconds))
+        self.entity_extraction_model_id = str(entity_extraction_model_id or "").strip()
+        if initialize_models and not self.entity_extraction_model_id:
+            raise ValueError("entity_extraction_model_id must come from application.yaml")
         self.prompts_file = prompts_file
         self._entity_cache = {}
         self._entity_lock = threading.RLock()
@@ -178,21 +190,26 @@ class GraphBuilder:
 
     def _initialize_extractors(self, temperature: float):
         if self.gliner_model is None:
-            self.gliner_model = load_gliner_model(self.embedding_engine)
+            self.gliner_model = load_gliner_model(
+                self.embedding_engine, model_id=self.entity_extraction_model_id
+            )
         if self.relation_chain is None and os.getenv("GROQ_API_KEY"):
             try:
                 from langchain_core.output_parsers import JsonOutputParser
                 from langchain_core.prompts import PromptTemplate
                 from langchain_groq import ChatGroq
                 try:
-                    from yaml_reader import YamlConfigReader
+                    from yaml_reader import PromptConfigReader
                 except ImportError:
-                    from .yaml_reader import YamlConfigReader
-                prompt_text = YamlConfigReader(self.prompts_file).get_prompt_template("relationship_extraction")
+                    from .yaml_reader import PromptConfigReader
+                prompt_text = PromptConfigReader(self.prompts_file).get_prompt_template("relationship_extraction")
                 self.relation_chain = (PromptTemplate(template=prompt_text,
                     input_variables=["chunk_text", "entities_list", "allowed_relations"])
                     | ChatGroq(model_name=self.relation_model or os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"),
-                               temperature=temperature, api_key=os.getenv("GROQ_API_KEY"), max_retries=0, timeout=30)
+                               temperature=temperature, api_key=os.getenv("GROQ_API_KEY"),
+                               max_tokens=self.relation_max_output_tokens,
+                               max_retries=self.relation_max_retries,
+                               timeout=self.relation_timeout_seconds)
                     | JsonOutputParser())
             except Exception as exc:
                 logger.warning("LLM relation extraction unavailable: %s", exc)
@@ -740,7 +757,8 @@ class GraphBuilder:
             return extraction
         started = time.perf_counter()
         result = None
-        for attempt in range(2):
+        retry_limit = max(0, int(self.relation_retry_attempts))
+        for attempt in range(retry_limit + 1):
             extraction["llm_calls"] = int(extraction.get("llm_calls", 0)) + 1
             try:
                 result = self.relation_chain.invoke({
@@ -757,14 +775,17 @@ class GraphBuilder:
                     self._relation_auth_failed = True
                     logger.error("Groq returned HTTP 401; disabling relationship extraction for this ingestion run")
                     break
-                if attempt == 0:
+                if attempt < retry_limit:
                     extraction["llm_retries"] = int(extraction.get("llm_retries", 0)) + 1
-                    time.sleep(0.25)
+                    if self.relation_retry_delay_seconds:
+                        time.sleep(self.relation_retry_delay_seconds)
                 logger.exception("Relationship extraction attempt %d failed", attempt + 1)
         if result is None:
             extraction["relationship_error"] = (
                 "Groq authentication failed; relationship extraction was disabled for this ingestion run"
-                if self._relation_auth_failed else "Groq relationship extraction failed after retry"
+                if self._relation_auth_failed else (
+                    f"Groq relationship extraction failed after {retry_limit + 1} attempt(s)"
+                )
             )
             record_timing("relationship_extraction", time.perf_counter() - started, status="failed")
             return extraction
@@ -784,7 +805,9 @@ class GraphBuilder:
                 "source_key": source["entity_key"], "target_key": target["entity_key"],
                 "relation": kind, "exact_sentence": sentence,
                 "start_char": offset, "end_char": offset + len(sentence),
-                "confidence": float(relation.get("confidence", 0.8)),
+                # Relationship extraction has no calibrated probability model.
+                # Keep confidence unknown instead of manufacturing a constant.
+                "confidence": None,
                 "extraction_method": "llm", "extractor_version": EXTRACTION_VERSION,
                 "prompt_version": PROMPT_VERSION,
             })
@@ -805,7 +828,7 @@ class GraphBuilder:
                 continue
             offset = text.index(sentence)
             rels.append({**r, "relation": relation, "start_char": offset,
-                "end_char": offset+len(sentence), "confidence": float(r.get("confidence", .8)),
+                "end_char": offset+len(sentence), "confidence": None,
                 "extraction_method": r.get("extraction_method", "test_or_plugin"),
                 "extractor_version": EXTRACTION_VERSION,"prompt_version":r.get("prompt_version",PROMPT_VERSION)})
         return {"entities": entities, "relationships": rels, "llm_calls": int(raw.get("llm_calls", 0)),
@@ -948,7 +971,7 @@ class GraphBuilder:
                     for relation in extraction["relationships"]:
                         claim_id = _hash(f"{relation['source_key']}|{relation['relation']}|{relation['target_key']}")[:40]
                         evidence_id = _hash(f"{claim_id}|{version}|{relation['start_char']}|{relation['end_char']}")[:40]
-                        confidence = float(relation.get("confidence", .8))
+                        confidence = None
                         claims.append({
                             "source": relation["source_key"], "target": relation["target_key"],
                             "version": version,
@@ -1184,8 +1207,7 @@ class GraphBuilder:
             WHERE cd.claim_id=d.claim_id AND ct.claim_id=t.claim_id AND cf.claim_id=f.claim_id
             RETURN DISTINCT vendor.entity_key AS vendor,event.entity_key AS event,
                 vendor.name AS vendor_name,event.name AS event_name,
-                [d.claim_id,t.claim_id,f.claim_id] AS premises,
-                (coalesce(d.confidence,0.5)+coalesce(t.confidence,0.5)+coalesce(f.confidence,0.5))/3.0 AS confidence"""
+                [d.claim_id,t.claim_id,f.claim_id] AS premises"""
         with self.driver.session(database=self.database) as session:
             candidates=session.run(query).data()
         expected=set()
@@ -1195,12 +1217,13 @@ class GraphBuilder:
             claim_id=_hash(rule["name"]+"|"+"|".join(premises))[:40]
             expected.add(claim_id)
             inferred_rows.append({"vendor": row["vendor"], "event": row["event"], "id": claim_id,
-                                  "confidence": row["confidence"], "premises": premises})
+                                  "confidence": None, "premises": premises})
         write_query = """UNWIND $rows AS row
             MATCH (s:Entity {entity_key:row.vendor}),(o:Entity {entity_key:row.event})
             MERGE (cl:Claim {claim_id:row.id}) ON CREATE SET cl.relation_type=$relation,cl.is_inferred=true,
                 cl.rule_name=$rule,cl.rule_version=$version,cl.extraction_method='deterministic_rule',cl.created_at=datetime()
-            SET cl.confidence=row.confidence,cl.status='active',cl.is_inferred=true
+            SET cl.confidence=row.confidence,cl.status='active',cl.is_inferred=true,
+                cl.rule_name=$rule,cl.rule_version=$version
             MERGE (s)-[:SUBJECT_OF]->(cl) MERGE (cl)-[:OBJECT]->(o)
             WITH cl,s,o,row UNWIND row.premises AS premise_id
             MATCH (premise:Claim {claim_id:premise_id,status:'active'}) MERGE (premise)-[:DERIVED_FROM]->(cl)

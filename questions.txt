@@ -1,0 +1,19 @@
+1. What happened to PMP-101 on March 8, and what did the operator do?
+
+2. What did the PMP-101 investigation find, and what evidence was still needed before closing the follow-up?
+
+3. What controls were specified before work on PMP-101 could proceed and before it returned to normal service?
+
+4. What was known—and still unknown—about PMP-102’s seal problem after the investigation?
+
+5. What part and supplier were listed for PMP-101, and what had not yet been confirmed?
+
+6. What does the April 4 SCADA record say about PMP-102, and how is that different from the operator’s reported leak?
+
+7. How do the two incident reviews differ in status and findings?
+
+8. What does the asset register say about PMP-101, and what threshold does its OEM manual give for vibration?
+
+9. What delivery dates appear in the two PMP-102 purchase-request records, and what should an answer preserve about them?
+
+10. What process sequence does the overview describe, and does it establish that a specific asset caused either event?

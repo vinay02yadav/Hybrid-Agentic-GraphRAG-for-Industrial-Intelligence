@@ -165,9 +165,12 @@ def check_runtime_environment() -> dict[str, str | bool]:
     unreachable. Neo4j is therefore reported as a separate graph capability,
     rather than making this entire preflight fail.
     """
-    config = yaml_reader.YamlConfigReader(YAML_FILE_PATH).config
-    models = config.get("models", {})
-    if models.get("embedding_device") != "cuda" or models.get("reranker_device") != "cuda":
+    config = yaml_reader.validate_application_config(
+        yaml_reader.YamlConfigReader(YAML_FILE_PATH).config
+    )
+    models = config["models"]
+    evaluation = config["evaluation"]
+    if models["embedding_device"] != "cuda" or models["reranker_device"] != "cuda":
         raise RuntimeError("GPU-only mode requires embedding_device and reranker_device to both be 'cuda'")
     import torch
     if not torch.cuda.is_available():
@@ -176,7 +179,7 @@ def check_runtime_environment() -> dict[str, str | bool]:
             "select a Colab GPU runtime and reconnect."
         )
     required_secrets = ["GROQ_API_KEY"]
-    if bool(config.get("evaluation", {}).get("enabled", True)):
+    if evaluation["enabled"]:
         required_secrets.append("GEMINI_API_KEY")
     missing = [name for name in required_secrets if not os.getenv(name)]
     if missing:
@@ -218,13 +221,11 @@ def check_runtime_environment() -> dict[str, str | bool]:
             "present (not validated by an API request)"
             if os.getenv("GEMINI_API_KEY") else "missing (evaluation disabled)"
         ),
-        "ragas_judge_model": os.getenv(
-            "GEMINI_MODEL",
-            str(config.get("evaluation", {}).get("model", "gemini-3.8-flash")),
-        ),
-        "chat_model": str(models.get("chat", "")),
-        "embedding_model": str(models.get("embedding", "")),
-        "reranker_model": str(models.get("reranker", "")),
+        "ragas_judge_model": os.getenv("GEMINI_MODEL", str(evaluation["model"])),
+        "answer_model": str(models["answer"]),
+        "evidence_review_model": str(models["evidence_review"]),
+        "embedding_model": str(models["embedding"]),
+        "reranker_model": str(models["reranker"]),
     }
 
 
@@ -243,22 +244,23 @@ class App:
         )
         self.doc_loader = doc_loader
         self.config_reader = yaml_reader.YamlConfigReader(YAML_FILE_PATH)
-        self.config = self.config_reader.config
-        self.models = self.config.get("models", {})
-        self.retrieval_config = self.config.get("retrieval", {})
-        self.ingestion_config = self.config.get("ingestion", {})
-        self.evaluation_config = self.config.get("evaluation", {})
+        self.config = yaml_reader.validate_application_config(self.config_reader.config)
+        self.models = self.config["models"]
+        self.retrieval_config = self.config["retrieval"]
+        self.ingestion_config = self.config["ingestion"]
+        self.evaluation_config = self.config["evaluation"]
         self.collection_name = str(self.config["collection_name"])
         persist_path = Path(os.getenv(
-            "CHROMA_PERSIST_DIRECTORY", str(self.config.get("persist_directory", "./chroma_db"))
+            "CHROMA_PERSIST_DIRECTORY", str(self.config["persist_directory"])
         )).expanduser()
         if not persist_path.is_absolute():
             persist_path = APP_DIR / persist_path
         self.persist_directory = str(persist_path.resolve())
-        embedding_name = str(self.models.get("embedding", ""))
+        embedding_name = str(self.models["embedding"])
         self.embedding_model = embedding_model
-        self.reranker_model = str(self.models.get("reranker", ""))
-        self.model_name = str(self.models.get("chat", ""))
+        self.reranker_model = str(self.models["reranker"])
+        self.model_name = str(self.models["answer"])
+        self.evidence_review_model_name = str(self.models["evidence_review"])
         self.agent_helper = None
         self.agent_bundle = None
         self.gliner_model = None
@@ -271,7 +273,7 @@ class App:
         self.neo4j_error = None
         self.neo4j_recovery_report = None
         try:
-            if self.models.get("embedding_device") != "cuda" or self.models.get("reranker_device") != "cuda":
+            if self.models["embedding_device"] != "cuda" or self.models["reranker_device"] != "cuda":
                 raise RuntimeError("GPU-only mode requires embedding_device and reranker_device to both be 'cuda'")
             try:
                 import torch
@@ -286,7 +288,7 @@ class App:
             # outage must not prevent the local GPU + Chroma vector path from
             # coming online. Document ingestion still requires Neo4j below.
             required_secrets = ["GROQ_API_KEY"]
-            if bool(self.evaluation_config.get("enabled", True)):
+            if self.evaluation_config["enabled"]:
                 required_secrets.append("GEMINI_API_KEY")
             missing_secrets = [name for name in required_secrets if not os.getenv(name)]
             if missing_secrets:
@@ -300,28 +302,37 @@ class App:
             if self.reranker_model != "BAAI/bge-reranker-v2-m3":
                 raise ValueError("application.yaml must configure BAAI/bge-reranker-v2-m3")
             if not self.model_name:
-                raise ValueError("application.yaml is missing models.chat")
+                raise ValueError("application.yaml is missing models.answer")
             if self.embedding_model is None:
                 self.embedding_model = _timed_initialization(
                     "embedding_model_load",
                     lambda: LocalSentenceTransformerEmbeddings(
                         model_name=embedding_name,
-                        device=self.models.get("embedding_device", "auto"),
-                        max_seq_length=int(self.models.get("embedding_max_seq_length", 8192)),
-                        batch_size=int(self.models.get("embedding_batch_size", 32)),
+                        device=self.models["embedding_device"],
+                        max_seq_length=int(self.models["embedding_max_seq_length"]),
+                        batch_size=int(self.models["embedding_batch_size"]),
                     ),
                     progress_callback=self.progress_callback,
                 )
             from agent import AgentHelper
-            generation_config = self.config.get("generation", {})
-            extraction_config = self.config.get("relationship_extraction", {})
+            generation_config = self.config["generation"]
+            extraction_config = self.config["relationship_extraction"]
             self.agent_helper = _timed_initialization(
                 "agent_configuration",
                 lambda: AgentHelper(
                     self.model_name,
-                    self.config.get("prompts_file", "prompts.yaml"),
-                    answer_max_tokens=int(generation_config.get("max_output_tokens", 384)),
-                    extraction_max_tokens=int(extraction_config.get("max_output_tokens", 1024)),
+                    self.config["prompts_file"],
+                    answer_max_tokens=int(generation_config["max_output_tokens"]),
+                    extraction_max_tokens=int(extraction_config["max_output_tokens"]),
+                    evidence_review_model=self.evidence_review_model_name,
+                    evidence_review_max_output_tokens=int(
+                        generation_config["evidence_review_max_output_tokens"]
+                    ),
+                    model_max_retries=int(generation_config["model_max_retries"]),
+                    relationship_max_retries=int(extraction_config["max_retries"]),
+                    relationship_request_timeout_seconds=int(
+                        extraction_config["request_timeout_seconds"]
+                    ),
                 ),
                 progress_callback=self.progress_callback,
             )
@@ -381,8 +392,24 @@ class App:
                     driver=driver,
                     database=os.getenv("NEO4J_DATABASE", "neo4j"),
                     initialize_models=False,
+                    entity_extraction_model_id=self.models["entity_extraction"],
                     write_batch_size=int(
-                        self.ingestion_config.get("neo4j_write_batch_size", 250)
+                        self.ingestion_config["neo4j_write_batch_size"]
+                    ),
+                    relation_max_output_tokens=int(
+                        self.config["relationship_extraction"]["max_output_tokens"]
+                    ),
+                    relation_max_retries=int(
+                        self.config["relationship_extraction"]["max_retries"]
+                    ),
+                    relation_timeout_seconds=int(
+                        self.config["relationship_extraction"]["request_timeout_seconds"]
+                    ),
+                    relation_retry_attempts=int(
+                        self.config["relationship_extraction"]["retry_attempts"]
+                    ),
+                    relation_retry_delay_seconds=float(
+                        self.config["relationship_extraction"]["retry_delay_seconds"]
                     ),
                 ),
                 progress_callback=self.progress_callback,
@@ -441,7 +468,9 @@ class App:
         try:
             self.gliner_model = _timed_initialization(
                 "gliner_ingestion_model_load",
-                lambda: load_gliner_model(self.embedding_model),
+                lambda: load_gliner_model(
+                    self.embedding_model, model_id=self.models["entity_extraction"]
+                ),
                 progress_callback=self.progress_callback,
             )
             if self.gliner_model is None:
@@ -459,13 +488,22 @@ class App:
             raise RuntimeError("BGE-M3 model is not initialized")
         if self.agent_helper is None:
             from agent import AgentHelper
-            generation_config = self.config.get("generation", {})
-            extraction_config = self.config.get("relationship_extraction", {})
+            generation_config = self.config["generation"]
+            extraction_config = self.config["relationship_extraction"]
             self.agent_helper = AgentHelper(
                 self.model_name,
-                self.config.get("prompts_file", "prompts.yaml"),
-                answer_max_tokens=int(generation_config.get("max_output_tokens", 384)),
-                extraction_max_tokens=int(extraction_config.get("max_output_tokens", 1024)),
+                self.config["prompts_file"],
+                answer_max_tokens=int(generation_config["max_output_tokens"]),
+                extraction_max_tokens=int(extraction_config["max_output_tokens"]),
+                evidence_review_model=self.evidence_review_model_name,
+                evidence_review_max_output_tokens=int(
+                    generation_config["evidence_review_max_output_tokens"]
+                ),
+                model_max_retries=int(generation_config["model_max_retries"]),
+                relationship_max_retries=int(extraction_config["max_retries"]),
+                relationship_request_timeout_seconds=int(
+                    extraction_config["request_timeout_seconds"]
+                ),
             )
         self.vector_store_retriever = _timed_initialization(
             "chroma_bm25_reranker_init",
@@ -474,15 +512,18 @@ class App:
                 collection_name=self.collection_name,
                 embedding_model=self.embedding_model,
                 reranker_model=self.reranker_model,
-                fetch_k=int(self.retrieval_config.get("fetch_k", 50)),
-                candidate_k=int(self.retrieval_config.get("candidate_k", 50)),
-                rerank_top_k=int(self.retrieval_config.get("top_k", 8)),
-                rrf_k=int(self.retrieval_config.get("rrf_k", 60)),
-                bm25_k=int(self.retrieval_config.get("bm25_k", 50)),
+                fetch_k=int(self.retrieval_config["fetch_k"]),
+                candidate_fetch_multiplier=int(
+                    self.retrieval_config["candidate_fetch_multiplier"]
+                ),
+                candidate_k=int(self.retrieval_config["candidate_k"]),
+                rerank_top_k=int(self.retrieval_config["top_k"]),
+                rrf_k=int(self.retrieval_config["rrf_k"]),
+                bm25_k=int(self.retrieval_config["bm25_k"]),
                 persist_directory=self.persist_directory,
-                reranker_device=self.models.get("reranker_device", "auto"),
-                reranker_max_length=int(self.models.get("reranker_max_length", 1024)),
-                reranker_batch_size=int(self.models.get("reranker_batch_size", 16)),
+                reranker_device=self.models["reranker_device"],
+                reranker_max_length=int(self.models["reranker_max_length"]),
+                reranker_batch_size=int(self.models["reranker_batch_size"]),
             ),
             progress_callback=self.progress_callback,
         )
@@ -516,33 +557,39 @@ class App:
             lambda: workflow.WorkflowManager(
                 retriever=self.vector_store_retriever.get_retriever(),
                 agents=agents,
-                max_retries=int(self.evaluation_config.get("max_supervisor_retries", 1)),
+                max_retries=int(self.evaluation_config["max_supervisor_retries"]),
                 embedding_engine=self.embedding_model,
-                evaluation_enabled=bool(self.evaluation_config.get("enabled", True)),
-                faithfulness_retry_threshold=float(self.evaluation_config.get("faithfulness_retry_threshold", 0.75)),
-                generation_config=self.config.get("generation", {}),
+                evaluation_enabled=bool(self.evaluation_config["enabled"]),
+                faithfulness_retry_threshold=float(self.evaluation_config["faithfulness_retry_threshold"]),
+                generation_config=self.config["generation"],
                 retrieval_config=self.retrieval_config,
-                answer_coverage_retry_threshold=float(self.evaluation_config.get("answer_coverage_retry_threshold", 4.5)),
-                context_relevance_retry_threshold=float(self.evaluation_config.get("context_relevance_retry_threshold", 0.60)),
-                evaluation_max_output_tokens=int(self.evaluation_config.get("max_output_tokens", 2048)),
+                query_understanding_config=self.config["query_understanding"],
+                answer_coverage_retry_threshold=float(self.evaluation_config["answer_coverage_retry_threshold"]),
+                context_relevance_retry_threshold=float(self.evaluation_config["context_relevance_retry_threshold"]),
+                evaluation_max_output_tokens=int(self.evaluation_config["max_output_tokens"]),
                 evaluation_model=(
                     os.getenv("GEMINI_MODEL")
-                    or str(self.evaluation_config.get("model", "gemini-3.8-flash"))
+                    or str(self.evaluation_config["model"])
                 ),
                 evaluation_base_url=(
                     os.getenv("GEMINI_OPENAI_BASE_URL")
-                    or str(self.evaluation_config.get(
-                        "base_url", "https://generativelanguage.googleapis.com/v1beta/openai/"
-                    ))
+                    or str(self.evaluation_config["base_url"])
                 ),
                 evaluation_request_timeout_seconds=float(
-                    self.evaluation_config.get("request_timeout_seconds", 5)
+                    self.evaluation_config["request_timeout_seconds"]
                 ),
                 evaluation_metric_timeout_seconds=float(
-                    self.evaluation_config.get("metric_timeout_seconds", 10)
+                    self.evaluation_config["metric_timeout_seconds"]
                 ),
                 evaluation_total_timeout_seconds=float(
-                    self.evaluation_config.get("total_timeout_seconds", 24)
+                    self.evaluation_config["total_timeout_seconds"]
+                ),
+                evaluation_worker_count=int(self.evaluation_config["worker_count"]),
+                evaluation_provider_retry_attempts=int(
+                    self.evaluation_config["provider_retry_attempts"]
+                ),
+                evaluation_provider_retry_delay_seconds=float(
+                    self.evaluation_config["provider_retry_delay_seconds"]
                 ),
             ),
             progress_callback=self.progress_callback,
@@ -574,8 +621,11 @@ class App:
         loader = self.doc_loader(
             file_paths=file_paths,
             urls=url_list,
-            max_file_workers=int(self.ingestion_config.get("file_workers", 4)),
-            max_url_workers=int(self.ingestion_config.get("url_workers", 6)),
+            chunk_size=int(self.ingestion_config["chunk_size"]),
+            chunk_overlap=int(self.ingestion_config["chunk_overlap"]),
+            max_file_workers=int(self.ingestion_config["file_workers"]),
+            max_url_workers=int(self.ingestion_config["url_workers"]),
+            timeout_seconds=int(self.ingestion_config["url_timeout_seconds"]),
         )
         documents = loader.load_and_split()
         load_errors = list(getattr(loader, "load_errors", []))
@@ -591,12 +641,28 @@ class App:
             builder = GraphBuilder(
                 embedding_engine=self.embedding_model,
                 vector_adapter=adapter,
-                write_batch_size=int(self.ingestion_config.get("neo4j_write_batch_size", 250)),
-                relationship_workers=int(self.ingestion_config.get("relationship_workers", 3)),
+                write_batch_size=int(self.ingestion_config["neo4j_write_batch_size"]),
+                relationship_workers=int(self.ingestion_config["relationship_workers"]),
+                relation_max_output_tokens=int(
+                    self.config["relationship_extraction"]["max_output_tokens"]
+                ),
+                relation_max_retries=int(
+                    self.config["relationship_extraction"]["max_retries"]
+                ),
+                relation_timeout_seconds=int(
+                    self.config["relationship_extraction"]["request_timeout_seconds"]
+                ),
+                relation_retry_attempts=int(
+                    self.config["relationship_extraction"]["retry_attempts"]
+                ),
+                relation_retry_delay_seconds=float(
+                    self.config["relationship_extraction"]["retry_delay_seconds"]
+                ),
+                entity_extraction_model_id=self.models["entity_extraction"],
                 relation_model=self.model_name,
                 relation_chain=(self.agent_bundle or self.agent_helper.get_agents()).get("relation_chain"),
                 gliner_model=self.gliner_model,
-                prompts_file=self.config.get("prompts_file", "prompts.yaml"),
+                prompts_file=self.config["prompts_file"],
             )
             self.gliner_model = builder.gliner_model
             synchronization_started = True
@@ -674,7 +740,14 @@ class App:
         finally:
             builder.close()
 
-    def invoke(self, query, retries=None):
+    def invoke(
+        self,
+        query,
+        retries=None,
+        answer_mode=None,
+        grounding_validation_enabled=None,
+        query_understanding_enabled=None,
+    ):
         local_reply = _local_small_talk_reply(query)
         if local_reply is not None:
             record_timing(
@@ -700,6 +773,19 @@ class App:
         if not self.app:
             return [{"system": {"generation": "Load the BGE-M3 collection or ingest a source first."}}]
         state = {"question": query}
+        if grounding_validation_enabled is not None:
+            if not isinstance(grounding_validation_enabled, bool):
+                raise TypeError("grounding_validation_enabled must be a boolean")
+            state["grounding_validation_enabled"] = grounding_validation_enabled
+        if query_understanding_enabled is not None:
+            if not isinstance(query_understanding_enabled, bool):
+                raise TypeError("query_understanding_enabled must be a boolean")
+            state["query_understanding_enabled"] = query_understanding_enabled
+        if answer_mode is not None:
+            normalized_mode = str(answer_mode).strip().casefold()
+            if normalized_mode not in {"normal", "extractive_fast"}:
+                raise ValueError("answer_mode must be 'normal' or 'extractive_fast'")
+            state["answer_mode"] = normalized_mode
         if retries is not None:
             state["retries"] = int(retries)
         return self.app.stream(state, stream_mode="updates")

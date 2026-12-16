@@ -114,8 +114,14 @@ class LocalBGEReranker:
     def score(self, query: str, passages: list[str]) -> list[float]:
         if not passages:
             return []
+        return self.score_pairs([(str(query), str(passage)) for passage in passages])
+
+    def score_pairs(self, pairs: list[tuple[str, str]]) -> list[float]:
+        """Score heterogeneous query/passage pairs in one local model call."""
+        if not pairs:
+            return []
         started = time.perf_counter()
-        pairs = [(str(query), str(passage)) for passage in passages]
+        pairs = [(str(query), str(passage)) for query, passage in pairs]
         try:
             model = self._get_model()  # Keep first-use model download/load out of inference timing.
             inference_started = time.perf_counter()
